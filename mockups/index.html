@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Luciveho · Шесть визуальных стилей</title>
+  <link rel="icon" href="../brand/luciveho/windows/luciveho.ico">
+  <style>
+    :root { background: #eae8e2; color: #242323; font: 15px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1640px; margin: auto; padding: 28px clamp(15px,4.4vw,70px) 36px; }
+    header { display: flex; justify-content: space-between; align-items: end; gap: 20px; margin-bottom: 20px; }
+    header img { width: clamp(95px, 12vw, 165px); align-self: flex-start; }
+    h1 { font-size: clamp(28px,4.2vw,55px); line-height: 1.07; letter-spacing: -.062em; font-weight: 720; margin: 0; }
+    header p { margin: 5px 0 0; color: #514e48; }
+    .cards { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 15px; }
+    .card { display: flex; flex-direction: column; background: #f9f8f4; color: inherit; border: 1px solid #d3cfc5;
+      border-radius: 12px; overflow: hidden; min-width: 0; text-decoration: none; }
+    .card:hover { border-color: #514e48; }
+    .card:focus-visible { outline: 2px solid #383530; outline-offset: 3px; }
+    .card img { display: block; width: 100%; height: auto; aspect-ratio: 8/5; background: #ddd9d0; }
+    .label { flex: 1; display: grid; grid-template-columns: 24px minmax(0,1fr) auto; align-items: baseline; gap: 9px;
+      padding: 11px 15px 12px; border-top: 1px solid #d3cfc5; }
+    .label > span { font-size: 12px; font-variant-numeric: tabular-nums; color: #58554e; }
+    .label h2 { font-size: 17px; margin: 0; letter-spacing: -.025em; line-height: 1.22; }
+    .label p { font-size: 13px; margin: 3px 0 0; color: #514e48; }
+    .label b { font-size: 17px; color: #514e48; font-weight: 500; }
+    @media (min-width: 1540px) { .cards { grid-template-columns: repeat(3,minmax(0,1fr)); } }
+    @media (max-width: 650px) { .cards { grid-template-columns: 1fr; } header { gap: 10px; } main { padding-block: 18px; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div><h1>Шесть стилей Luciveho</h1><p>Одна медиатека. Нажмите на вариант, чтобы рассмотреть его в полном размере.</p></div>
+      <img src="../brand/luciveho/svg/luciveho-horizontal-dark.svg" width="400" height="112" alt="Luciveho">
+    </header>
+    <div class="cards">
+      <a class="card" href="styles/01-porcelain.html" aria-label="01 · Фарфор, открыть в полном размере">
+        <img src="styles/previews/01-porcelain.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>01</span><div><h2>Фарфор</h2><p>Холодный белый, тонкие границы и чистый синий акцент.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+      <a class="card" href="styles/02-editorial.html" aria-label="02 · Бумажный архив, открыть в полном размере">
+        <img src="styles/previews/02-editorial.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>02</span><div><h2>Бумажный архив</h2><p>Тёплая бумага, антиква, бордовый и фотографии в паспарту.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+      <a class="card" href="styles/03-darkroom.html" aria-label="03 · Тёмная лаборатория, открыть в полном размере">
+        <img src="styles/previews/03-darkroom.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>03</span><div><h2>Тёмная лаборатория</h2><p>Графит, янтарные отметки и моноширинные подписи.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+      <a class="card" href="styles/04-glass.html" aria-label="04 · Ледяное стекло, открыть в полном размере">
+        <img src="styles/previews/04-glass.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>04</span><div><h2>Ледяное стекло</h2><p>Голубые и лиловые переливы, светлые края и полупрозрачные панели.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+      <a class="card" href="styles/05-olive.html" aria-label="05 · Оливковый, открыть в полном размере">
+        <img src="styles/previews/05-olive.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>05</span><div><h2>Оливковый</h2><p>Фисташковые поверхности, хвойный акцент и мягкие округлые формы.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+      <a class="card" href="styles/06-swiss.html" aria-label="06 · Швейцарская сетка, открыть в полном размере">
+        <img src="styles/previews/06-swiss.jpg" width="1440" height="900" alt="">
+        <div class="label"><span>06</span><div><h2>Швейцарская сетка</h2><p>Чёрные линии, плотная типографика, прямые углы и красный.</p></div><b aria-hidden="true">↗</b></div>
+      </a>
+    </div>
+  </main>
+</body>
+</html>

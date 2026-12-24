@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Luciveho · Варианты дизайна</title>
+  <style>
+    :root {
+      color-scheme: light; background: #edf0f5; color: #172033;
+      font: 15px/1.5 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 1540px; margin: auto; padding: 37px clamp(14px, 4vw, 58px); }
+    header { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 20px; }
+    h1 { font-size: clamp(29px, 4vw, 47px); letter-spacing: -.055em; font-weight: 690; margin: 0; line-height: 1.08; }
+    header p { margin: 8px 0 0; color: #506078; }
+    .compare { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+    .compare span { color: #506078; font-size: 13px; font-variant-numeric: tabular-nums; }
+    button, .open { font: inherit; font-size: 13px; font-weight: 650; color: white; background: #244ed2; border: 0; border-radius: 7px; padding: 8px 13px; text-decoration: none; cursor: pointer; }
+    button:hover, .open:hover { background: #1b3fb7; }
+    button:disabled { background: #dce2ed; color: #495871; cursor: default; }
+    button:active, .open:active { transform: translateY(1px); }
+    :focus-visible { outline: 2px solid #244ed2; outline-offset: 3px; }
+    .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 15px; }
+    article { background: #fff; border: 1px solid #d6deeb; border-radius: 12px; overflow: hidden; min-width: 0; display: flex; flex-direction: column; }
+    .shot { display: block; background: #e7ebf3; aspect-ratio: 8/5; overflow: hidden; outline-offset: -4px; }
+    .shot img { display: block; width: 100%; height: auto; }
+    .description { padding: 13px 15px; display: flex; flex-direction: column; gap: 7px; flex: 1; }
+    .description h2 { font-size: 17px; line-height: 1.18; letter-spacing: -.02em; margin: 0; }
+    .description h2 span { color: #536687; font-size: 12px; font-variant-numeric: tabular-nums; margin-right: 6px; }
+    .description p { margin: 0; color: #4a5870; font-size: 13px; }
+    .card-actions { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin-top: auto; padding-top: 5px; }
+    .card-actions label { display: inline-flex; gap: 6px; align-items: center; min-height: 34px; font-size: 13px; cursor: pointer; }
+    input { accent-color: #244ed2; width: 16px; height: 16px; margin: 0; }
+    .open { background: #e8eeff; color: #2148c2; }
+    .open:hover { background: #dce6ff; }
+    .manual { margin-bottom: 12px; padding: 9px 13px; border: 1px solid #d6deeb; border-radius: 9px; background: #fff; }
+    .manual a { color: #244ed2; margin-left: 9px; }
+    @media (max-width: 1050px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 620px) { main { padding-block: 18px; } .cards { grid-template-columns: 1fr; } }
+    @media (prefers-reduced-motion: reduce) { button:active, .open:active { transform: none; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <div>
+        <h1>Luciveho</h1>
+        <p>Шесть вариантов медиатеки. На снимках выбран один и тот же набор из 24 объектов.</p>
+      </div>
+      <div class="compare">
+        <span id="count" aria-live="polite">Выбрано 0 из 2</span>
+        <button id="compare" type="button" disabled>Открыть рядом</button>
+      </div>
+    </header>
+    <div class="manual" id="manual" hidden>
+      Если браузер ограничил всплывающие окна, откройте варианты по очереди.
+      <a id="open-left" target="LucivehoLeft">Левый вариант</a>
+      <a id="open-right" target="LucivehoRight">Правый вариант</a>
+    </div>
+    <div class="cards">
+      <article>
+        <a class="shot" href="01-gallery.html?state=compare" aria-label="Открыть макет 01">
+          <img src="assets/previews/01-gallery.jpg" width="1440" height="900" alt="Сетка на всю ширину с панелью выделения снизу">
+        </a>
+        <div class="description">
+          <h2><span>01</span>Фотографии во всё окно</h2>
+          <p>Широкая лента по дням. Панель копирования появляется снизу после выбора.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="01-gallery.html" aria-label="Сравнить макет 01"> Сравнить</label>
+            <a class="open" href="01-gallery.html?state=compare" aria-label="Открыть макет 01">Открыть</a>
+          </div>
+        </div>
+      </article>
+      <article>
+        <a class="shot" href="02-library.html?state=compare" aria-label="Открыть макет 02">
+          <img src="assets/previews/02-library.jpg" width="1440" height="900" alt="Слева дерево лет и месяцев, назначение и копирование вверху">
+        </a>
+        <div class="description">
+          <h2><span>02</span>Библиотека слева</h2>
+          <p>Разделы, годы и месяцы в боковой колонке. Копирование закреплено сверху.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="02-library.html" aria-label="Сравнить макет 02"> Сравнить</label>
+            <a class="open" href="02-library.html?state=compare" aria-label="Открыть макет 02">Открыть</a>
+          </div>
+        </div>
+      </article>
+      <article>
+        <a class="shot" href="03-timeline.html?state=compare" aria-label="Открыть макет 03">
+          <img src="assets/previews/03-timeline.jpg" width="1440" height="900" alt="Справа ползунок времени, список месяцев и превью">
+        </a>
+        <div class="description">
+          <h2><span>03</span>Шкала времени</h2>
+          <p>Ползунок справа показывает месяц и превью. Перетащите его к нужной дате.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="03-timeline.html" aria-label="Сравнить макет 03"> Сравнить</label>
+            <a class="open" href="03-timeline.html?state=compare" aria-label="Открыть макет 03">Открыть</a>
+          </div>
+        </div>
+      </article>
+      <article>
+        <a class="shot" href="04-review.html?state=compare" aria-label="Открыть макет 04">
+          <img src="assets/previews/04-review.jpg" width="1440" height="900" alt="Текущая фотография крупно, лента соседних миниатюр снизу">
+        </a>
+        <div class="description">
+          <h2><span>04</span>Большой просмотр</h2>
+          <p>Кадр целиком и полоса соседних снимков. Можно листать и отмечать с клавиатуры.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="04-review.html" aria-label="Сравнить макет 04"> Сравнить</label>
+            <a class="open" href="04-review.html?state=compare" aria-label="Открыть макет 04">Открыть</a>
+          </div>
+        </div>
+      </article>
+      <article>
+        <a class="shot" href="05-tray.html?state=compare" aria-label="Открыть макет 05">
+          <img src="assets/previews/05-tray.jpg" width="1440" height="900" alt="Справа выбранные миниатюры со своим управлением">
+        </a>
+        <div class="description">
+          <h2><span>05</span>Отобранные кадры</h2>
+          <p>Выбор из разных месяцев собран справа. Оттуда можно убрать кадр или найти его в ленте.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="05-tray.html" aria-label="Сравнить макет 05"> Сравнить</label>
+            <a class="open" href="05-tray.html?state=compare" aria-label="Открыть макет 05">Открыть</a>
+          </div>
+        </div>
+      </article>
+      <article>
+        <a class="shot" href="06-contact-sheet.html?state=compare" aria-label="Открыть макет 06">
+          <img src="assets/previews/06-contact-sheet.jpg" width="1440" height="900" alt="Плотные группы миниатюр со сворачиванием и выделением дня">
+        </a>
+        <div class="description">
+          <h2><span>06</span>Обзор по дням</h2>
+          <p>Дни можно сворачивать и отмечать целиком. Минимальный масштаб показывает месяцы.</p>
+          <div class="card-actions">
+            <label><input type="checkbox" value="06-contact-sheet.html" aria-label="Сравнить макет 06"> Сравнить</label>
+            <a class="open" href="06-contact-sheet.html?state=compare" aria-label="Открыть макет 06">Открыть</a>
+          </div>
+        </div>
+      </article>
+    </div>
+  </main>
+  <script>
+    "use strict";
+    const choices = [...document.querySelectorAll('input[type="checkbox"]')];
+    const compare = document.querySelector("#compare");
+    const count = document.querySelector("#count");
+    const manual = document.querySelector("#manual");
+    let chosen = [];
+    function sync() {
+      chosen = choices.filter(check => check.checked);
+      compare.disabled = chosen.length !== 2;
+      count.textContent = "Выбрано " + chosen.length + " из 2";
+      for (const check of choices) check.disabled = chosen.length === 2 && !check.checked;
+    }
+    for (const check of choices) check.addEventListener("change", () => { manual.hidden = true; sync(); });
+    compare.addEventListener("click", () => {
+      const width = Math.floor(screen.availWidth / 2);
+      const height = Math.max(400, screen.availHeight - 55);
+      manual.hidden = false;
+      ["left", "right"].forEach((side, index) => {
+        const link = document.querySelector("#open-" + side);
+        link.href = chosen[index].value + "?state=compare";
+        const start = (screen.availLeft || 0) + index * width;
+        window.open(link.href, link.target, "popup,width=" + width + ",height=" + height + ",left=" + start + ",top=0");
+      });
+    });
+    sync();
+  </script>
+</body>
+</html>
