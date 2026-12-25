@@ -1,0 +1,2 @@
+# The protocol generator and its byte-for-byte test use LF.
+src/lib/protocol.ts text eol=lf
