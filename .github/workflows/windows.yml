@@ -1,0 +1,65 @@
+name: Windows installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Check Windows toolchain
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc --version --verbose
+      - name: Test
+        run: .\scripts\windows.ps1 -Action Test
+      - name: Bundle
+        run: .\scripts\windows.ps1 -Action Bundle
+      - name: Verify installed release binaries
+        run: |
+          $release = Join-Path $PWD 'target/x86_64-pc-windows-msvc/release'
+          $setup = Join-Path $release 'bundle/nsis/Luciveho-Setup.exe'
+          $install = Join-Path $env:RUNNER_TEMP 'Luciveho'
+          $process = Start-Process -FilePath $setup -ArgumentList "/S /D=$install" -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "NSIS exited with code $($process.ExitCode)" }
+
+          foreach ($binary in @('luciveho.exe', 'luciveho-device.exe')) {
+            $installed = Join-Path $install $binary
+            $expected = Join-Path $release $binary
+            if ((Get-FileHash $installed).Hash -ne (Get-FileHash $expected).Hash) {
+              throw "$binary differs from the release build"
+            }
+
+            $pe = [IO.File]::ReadAllBytes($installed)
+            $header = [BitConverter]::ToInt32($pe, 0x3c)
+            if ([BitConverter]::ToUInt32($pe, $header) -ne 0x4550 -or
+                [BitConverter]::ToUInt16($pe, $header + 4) -ne 0x8664) {
+              throw "$binary is not an x64 PE"
+            }
+            Write-Host "Verified installed x64 release binary: $binary"
+          }
+
+          Get-AuthenticodeSignature $setup | Select-Object Status, StatusMessage | Format-List
+          Get-FileHash $setup -Algorithm SHA256 | Format-List
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Luciveho-Setup
+          path: target/x86_64-pc-windows-msvc/release/bundle/nsis/Luciveho-Setup.exe
+          if-no-files-found: error
+          retention-days: 7

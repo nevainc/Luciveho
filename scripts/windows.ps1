@@ -62,7 +62,7 @@ try {
             Run-Checked 'npm.cmd' @('ci')
             Run-Checked 'cargo' @('build', '--locked', '--release', '--target', $target, '-p', 'luciveho-device', '--no-default-features')
             Copy-Item (Join-Path $targetRoot 'release/luciveho-device.exe') $sidecar -Force
-            Run-Checked 'npm.cmd' @('run', 'tauri', '--', 'build', '--target', $target, '--bundles', 'nsis')
+            Run-Checked 'npm.cmd' @('run', 'tauri', '--', 'build', '--target', $target, '--bundles', 'nsis', '--', '--locked')
             $setup = @(Get-ChildItem (Join-Path $targetRoot 'release/bundle/nsis') -Filter '*-setup.exe'
                 | Where-Object Name -ne 'Luciveho-Setup.exe' | Sort-Object LastWriteTime -Descending)
             if ($setup.Count -eq 0) { throw 'Tauri did not produce the NSIS installer.' }
