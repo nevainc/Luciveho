@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "src-tauri"]
+default-members = ["crates/protocol", "crates/core", "crates/device-host", "crates/local-store", "crates/probe", "crates/source", "crates/source-wpd"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+luciveho-protocol = { path = "crates/protocol" }
+luciveho-source = { path = "crates/source" }
+luciveho-source-wpd = { path = "crates/source-wpd" }
+luciveho-store = { path = "crates/local-store" }
+luciveho-core = { path = "crates/core" }
+sha2 = "0.10"
+tempfile = "3"

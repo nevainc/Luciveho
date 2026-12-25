@@ -1,0 +1,21 @@
+[package]
+name = "luciveho-core"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+luciveho-protocol.workspace = true
+luciveho-source.workspace = true
+luciveho-store.workspace = true
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+luciveho-platform-windows = { path = "../platform-windows" }

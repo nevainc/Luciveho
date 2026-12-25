@@ -1,0 +1,767 @@
+use luciveho_core::{
+    catalog::Catalog,
+    device::DeviceHost,
+    disk,
+    import::{self, CANCEL, Checkpoint, PAUSE, RUN},
+};
+use luciveho_protocol::{
+    Device, Filter, Folder, PlanInfo, Reply, Request, Select, Status, Tile, View,
+};
+use luciveho_store::{FileEntry, Job, Result, Store};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+    },
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
+
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Debug)]
+pub struct SourceConfig {
+    pub executable: PathBuf,
+    pub env: Vec<(String, String)>,
+    pub fixture: bool,
+    pub checkpoint: Option<String>,
+}
+
+struct Plan {
+    job: Job,
+    files: Vec<FileEntry>,
+    revision: u32,
+    token: String,
+}
+
+struct Model {
+    catalog: Catalog,
+    device: Option<Device>,
+    devices: Vec<Device>,
+    state: String,
+    folder: Option<Folder>,
+    plan: Option<Plan>,
+    session: u64,
+    job: Option<String>,
+    viewport: HashSet<String>,
+}
+
+#[derive(Default)]
+struct Cache {
+    data: HashMap<(String, bool), Arc<[u8]>>,
+    order: VecDeque<(String, bool)>,
+    len: usize,
+}
+
+impl Cache {
+    fn get(&mut self, key: &(String, bool)) -> Option<Arc<[u8]>> {
+        let bytes = self.data.get(key)?.clone();
+        self.order.retain(|candidate| candidate != key);
+        self.order.push_back(key.clone());
+        Some(bytes)
+    }
+    fn put(&mut self, key: (String, bool), data: &[u8]) {
+        if data.len() > CACHE_BYTES || self.data.contains_key(&key) {
+            return;
+        }
+        while self.len + data.len() > CACHE_BYTES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(bytes) = self.data.remove(&old) {
+                self.len -= bytes.len();
+            }
+        }
+        self.len += data.len();
+        self.order.push_back(key.clone());
+        self.data.insert(key, data.into());
+    }
+}
+
+pub struct Engine {
+    config: SourceConfig,
+    host: Mutex<Option<DeviceHost>>,
+    model: Mutex<Model>,
+    previews: Mutex<Cache>,
+    decode: Mutex<()>,
+    pub store: Mutex<Store>,
+    pub control: AtomicU8,
+    pub running: AtomicBool,
+    scanning: AtomicBool,
+    sequence: AtomicU32,
+    app: AppHandle,
+}
+
+fn folder(path: String) -> Folder {
+    Folder {
+        path,
+        token: Uuid::new_v4().to_string(),
+    }
+}
+
+fn pseudonym(device: &Device) -> String {
+    format!("{:x}", Sha256::digest(device.id.as_bytes()))
+}
+
+impl Engine {
+    pub fn new(app: AppHandle, config: SourceConfig, store: Store) -> Result<Arc<Self>> {
+        let folder = store.setting("destination")?.map(folder);
+        let recoverable = store.recoverable()?;
+        let latest = recoverable.clone().or(store.latest()?);
+        if let Some(job) = &recoverable {
+            if job.state == "running" || job.state == "queued" {
+                store.set_job(&job.id, "interrupted")?;
+            }
+        }
+        let engine = Arc::new(Self {
+            config,
+            host: Mutex::new(None),
+            previews: Mutex::default(),
+            decode: Mutex::default(),
+            store: Mutex::new(store),
+            control: AtomicU8::new(RUN),
+            running: AtomicBool::new(false),
+            scanning: AtomicBool::new(false),
+            sequence: AtomicU32::new(0),
+            app,
+            model: Mutex::new(Model {
+                catalog: Catalog::default(),
+                device: None,
+                devices: vec![],
+                state: "waiting".into(),
+                plan: None,
+                folder,
+                session: 0,
+                job: latest.map(|job| job.id),
+                viewport: HashSet::new(),
+            }),
+        });
+        if let Some(job) = recoverable {
+            let _ = import::recover(&engine.store, &job);
+        }
+        Ok(engine)
+    }
+
+    pub fn emit(&self, topic: &str) {
+        let seq = self.sequence.fetch_add(1, Ordering::AcqRel) + 1;
+        let model = self.model.lock().unwrap();
+        let _ = self
+            .app
+            .emit(topic, (model.session.to_string(), seq, model.job.clone()));
+    }
+
+    pub fn status(&self) -> Result<Status> {
+        let (session, device, state, folder, job) = {
+            let model = self.model.lock().unwrap();
+            (
+                model.session,
+                model.device.as_ref().map(|d| d.name.clone()),
+                model.state.clone(),
+                model.folder.clone(),
+                model.job.clone(),
+            )
+        };
+        let job = job
+            .map(|id| self.store.lock().unwrap().status(&id))
+            .transpose()?;
+        Ok(Status {
+            session_id: session.to_string(),
+            sequence: self.sequence.load(Ordering::Acquire),
+            device,
+            state,
+            destination: folder,
+            job,
+        })
+    }
+
+    pub fn devices(&self) -> Vec<String> {
+        self.model
+            .lock()
+            .unwrap()
+            .devices
+            .iter()
+            .map(|d| d.name.clone())
+            .collect()
+    }
+
+    pub fn connect(self: &Arc<Self>, choice: Option<usize>) {
+        if self.running.load(Ordering::Acquire) || self.scanning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let engine = self.clone();
+        std::thread::spawn(move || {
+            let result = engine.scan(choice);
+            if let Err(error) = result {
+                let mut model = engine.model.lock().unwrap();
+                model.state = if model.device.is_some() && model.catalog.revision() > 0 {
+                    "partial"
+                } else if !engine.config.fixture
+                    && error
+                        .downcast_ref::<luciveho_source::SourceError>()
+                        .is_some_and(|e| e.code == "platform")
+                {
+                    "waiting"
+                } else {
+                    "access"
+                }
+                .into();
+            }
+            engine.scanning.store(false, Ordering::Release);
+            engine.emit("device-state");
+        });
+    }
+
+    fn scan(&self, choice: Option<usize>) -> Result<()> {
+        let mut host = DeviceHost::spawn(
+            &self.config.executable,
+            &self.config.env,
+            Duration::from_secs(8),
+        )?;
+        let session = host.session();
+        {
+            let mut model = self.model.lock().unwrap();
+            model.state = "discovering".into();
+            model.session = session;
+            model.catalog = Catalog::default();
+            model.viewport.clear();
+            model.plan = None;
+            model.device = None;
+        }
+        *self.previews.lock().unwrap() = Cache::default();
+        self.emit("device-state");
+        let (Reply::Devices { devices }, _) = host.call(Request::Discover)? else {
+            return Err("Не удалось обнаружить устройства".into());
+        };
+        let device = if devices.len() == 1 {
+            devices.first().cloned()
+        } else {
+            choice.and_then(|index| devices.get(index).cloned())
+        };
+        {
+            let mut model = self.model.lock().unwrap();
+            model.devices = devices;
+            model.state = if model.devices.is_empty() {
+                "waiting"
+            } else if device.is_none() {
+                "choose"
+            } else {
+                "opening"
+            }
+            .into();
+        }
+        self.emit("device-state");
+        let Some(device) = device else {
+            return Ok(());
+        };
+        let (Reply::Opened { device }, _) = host.call(Request::Open { id: device.id })? else {
+            return Err("Не удалось открыть источник".into());
+        };
+        {
+            let mut model = self.model.lock().unwrap();
+            model.device = Some(device);
+            model.state = "scanning".into();
+        }
+        *self.host.lock().unwrap() = Some(host);
+        self.emit("device-state");
+        let mut cursor = 0;
+        let mut partial = false;
+        let mut batches = 0;
+        loop {
+            let (
+                Reply::Page {
+                    resources,
+                    next,
+                    partial: failed,
+                },
+                _,
+            ) = self
+                .host
+                .lock()
+                .unwrap()
+                .as_mut()
+                .ok_or("Источник отключён")?
+                .call(Request::Enumerate { cursor, limit: 256 })?
+            else {
+                return Err("Не удалось прочитать страницу".into());
+            };
+            partial |= failed;
+            self.model.lock().unwrap().catalog.insert(resources);
+            batches += 1;
+            if batches == 1 || batches % 12 == 0 || next.is_none() {
+                self.emit("scan-batch");
+            }
+            let Some(next) = next.filter(|&next| next > cursor) else {
+                break;
+            };
+            cursor = next;
+            std::thread::yield_now();
+        }
+        self.refresh_copied()?;
+        self.model.lock().unwrap().state = if partial { "partial" } else { "ready" }.into();
+        Ok(())
+    }
+
+    pub fn watch(self: &Arc<Self>) {
+        let weak = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_secs(3));
+                let Some(engine) = weak.upgrade() else {
+                    break;
+                };
+                if engine.config.fixture
+                    || engine.running.load(Ordering::Acquire)
+                    || engine.scanning.load(Ordering::Acquire)
+                {
+                    continue;
+                }
+                let (state, device) = {
+                    let model = engine.model.lock().unwrap();
+                    (model.state.clone(), model.device.clone())
+                };
+                if matches!(state.as_str(), "waiting" | "access") {
+                    engine.connect(None);
+                } else if let Some(device) = device {
+                    let Ok(mut guard) = engine.host.try_lock() else {
+                        continue;
+                    };
+                    let present = guard.as_mut().is_some_and(|host| {
+                    matches!(host.call(Request::Discover),Ok((Reply::Devices { devices },_)) if devices.iter().any(|d| d.id == device.id))
+                });
+                    if !present {
+                        guard.take();
+                        drop(guard);
+                        engine.disconnect();
+                        engine.connect(None);
+                    }
+                }
+            }
+        });
+    }
+
+    fn disconnect(&self) {
+        {
+            let mut model = self.model.lock().unwrap();
+            model.catalog = Catalog::default();
+            model.device = None;
+            model.state = "waiting".into();
+            model.viewport.clear();
+            model.plan = None;
+        }
+        *self.previews.lock().unwrap() = Cache::default();
+        self.emit("device-state");
+    }
+
+    pub fn query(&self, filter: Filter) -> View {
+        self.model.lock().unwrap().catalog.query(filter)
+    }
+
+    pub fn page(&self, view: u32, revision: u32, start: u32, count: u32) -> Result<Vec<Tile>> {
+        Ok(self
+            .model
+            .lock()
+            .unwrap()
+            .catalog
+            .page(view, revision, start, count)?)
+    }
+
+    pub fn position(&self, id: &str) -> Option<u32> {
+        self.model.lock().unwrap().catalog.position(id)
+    }
+
+    pub fn select(
+        &self,
+        action: Select,
+        view: u32,
+        revision: u32,
+    ) -> Result<luciveho_protocol::SelectionSummary> {
+        Ok(self
+            .model
+            .lock()
+            .unwrap()
+            .catalog
+            .select(action, view, revision)?)
+    }
+
+    pub fn viewport(&self, ids: Vec<String>) {
+        self.model.lock().unwrap().viewport = ids.into_iter().take(350).collect();
+    }
+
+    pub fn preview(&self, id: String, large: bool) -> Result<Vec<u8>> {
+        let _decode = self.decode.lock().unwrap();
+        let key = (id.clone(), large);
+        let (resource, session) = {
+            let model = self.model.lock().unwrap();
+            if model.device.is_none() || (!large && !model.viewport.contains(&id)) {
+                return Ok(Vec::new());
+            }
+            (model.catalog.preview_resource(&id), model.session)
+        };
+        if let Some(bytes) = self.previews.lock().unwrap().get(&key) {
+            return Ok(bytes.to_vec());
+        }
+        let Some(resource) = resource else {
+            return Ok(Vec::new());
+        };
+        if self.running.load(Ordering::Acquire) {
+            return Ok(Vec::new());
+        }
+        let bytes = {
+            let mut guard = self.host.lock().unwrap();
+            let Some(host) = guard.as_mut().filter(|h| h.session() == session) else {
+                return Ok(Vec::new());
+            };
+            match host.call(Request::Thumbnail {
+                id: resource.id.clone(),
+                large,
+            }) {
+                Ok((Reply::Image, bytes)) => bytes,
+                _ if resource.kind == luciveho_protocol::Kind::Photo
+                    && resource.bytes.is_some_and(|n| n <= 8 * 1024 * 1024)
+                    && large =>
+                {
+                    let mut bytes = vec![];
+                    if matches!(
+                        host.call(Request::BeginRead { id: resource.id }),
+                        Ok((Reply::Ok, _))
+                    ) {
+                        loop {
+                            match host.call(Request::NextBlock) {
+                                Ok((Reply::Block, block))
+                                    if bytes.len() + block.len() <= 8 * 1024 * 1024 =>
+                                {
+                                    bytes.extend(block)
+                                }
+                                Ok((Reply::End, _)) => break,
+                                _ => {
+                                    let _ = host.call(Request::Cancel);
+                                    bytes.clear();
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    bytes
+                }
+                _ => Vec::new(),
+            }
+        };
+        if bytes.is_empty() {
+            return Ok(bytes);
+        }
+        let data =
+            crate::preview::decode(&bytes, if large { 2400 } else { 720 }).unwrap_or_default();
+        if self.model.lock().unwrap().session != session {
+            return Ok(Vec::new());
+        }
+        self.previews.lock().unwrap().put(key, &data);
+        Ok(data)
+    }
+
+    pub fn destination(&self, path: PathBuf) -> Result<Folder> {
+        let path = disk::destination(&path)?;
+        let folder = folder(path.to_str().ok_or("Неподдерживаемый путь")?.to_owned());
+        self.store
+            .lock()
+            .unwrap()
+            .set_setting("destination", &folder.path)?;
+        {
+            let mut model = self.model.lock().unwrap();
+            model.folder = Some(folder.clone());
+            model.plan = None;
+        }
+        self.refresh_copied()?;
+        Ok(folder)
+    }
+
+    pub fn forget_destination(&self) -> Result<()> {
+        self.store.lock().unwrap().forget_setting("destination")?;
+        let mut model = self.model.lock().unwrap();
+        model.folder = None;
+        model.plan = None;
+        model.catalog.set_copied(HashSet::new());
+        Ok(())
+    }
+
+    fn refresh_copied(&self) -> Result<()> {
+        if !self.config.fixture {
+            return Ok(());
+        }
+        let (path, source, groups) = {
+            let model = self.model.lock().unwrap();
+            let Some(path) = model.folder.as_ref().map(|path| path.path.clone()) else {
+                return Ok(());
+            };
+            let Some(source) = model.device.as_ref().map(pseudonym) else {
+                return Ok(());
+            };
+            let groups: Vec<_> = model
+                .catalog
+                .resources()
+                .map(|(id, rows)| {
+                    (
+                        id.to_owned(),
+                        rows.iter()
+                            .map(|r| (r.persistent_id.clone(), r.bytes))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            (path, source, groups)
+        };
+        let history = self.store.lock().unwrap().repeat_index(&source, &path)?;
+        let mut copied = HashSet::new();
+        let root = Path::new(&path);
+        for (id, rows) in groups {
+            if rows.iter().all(|(key, size)| {
+                let Some(key) = key.as_ref() else {
+                    return false;
+                };
+                size.is_some()
+                    && history.get(key).is_some_and(|entries| {
+                        entries.iter().any(|entry| {
+                            entry.expected == *size
+                                && entry
+                                    .destination
+                                    .as_deref()
+                                    .and_then(|path| disk::path_in(root, path).ok())
+                                    .is_some_and(|path| {
+                                        import::file_hash(&path).is_ok_and(|(len, hash)| {
+                                            entry.length == Some(len)
+                                                && entry.hash.as_ref() == Some(&hash)
+                                        })
+                                    })
+                        })
+                    })
+            }) {
+                copied.insert(id);
+            }
+        }
+        self.model.lock().unwrap().catalog.set_copied(copied);
+        Ok(())
+    }
+
+    pub fn plan(
+        &self,
+        token: String,
+        revision: u32,
+        by_month: bool,
+        allow_partial: bool,
+    ) -> Result<PlanInfo> {
+        let (source, path, groups, selection, incomplete) = {
+            let model = self.model.lock().unwrap();
+            let selection = model.catalog.summary();
+            if selection.revision != revision {
+                return Err("Выбор изменился, проверьте состав".into());
+            }
+            let source = pseudonym(model.device.as_ref().ok_or("Источник отключён")?);
+            let path = model
+                .folder
+                .as_ref()
+                .filter(|folder| folder.token == token)
+                .ok_or("Выберите папку назначения")?
+                .path
+                .clone();
+            let incomplete = model.state != "ready";
+            if incomplete && !allow_partial {
+                return Err(
+                    if model.catalog.tracks_new_batches() && model.state == "scanning" {
+                        "Дождитесь конца обхода или выберите «Только найденные сейчас»"
+                    } else {
+                        "Обход не завершён. Подтвердите копирование найденного"
+                    }
+                    .into(),
+                );
+            }
+            (
+                source,
+                path,
+                model.catalog.selected_resources(),
+                selection,
+                incomplete,
+            )
+        };
+        let (job, files) = import::new_job(source, Path::new(&path), by_month, groups)?;
+        let plan = PlanInfo {
+            id: job.id.clone(),
+            selection,
+            incomplete,
+            path,
+        };
+        self.model.lock().unwrap().plan = Some(Plan {
+            job,
+            files,
+            revision,
+            token,
+        });
+        Ok(plan)
+    }
+
+    pub fn start(self: &Arc<Self>, id: String) -> Result<()> {
+        let plan = {
+            let mut model = self.model.lock().unwrap();
+            let plan = model
+                .plan
+                .take()
+                .filter(|plan| plan.job.id == id)
+                .ok_or("План недоступен")?;
+            if model.catalog.summary().revision != plan.revision
+                || model
+                    .folder
+                    .as_ref()
+                    .is_none_or(|folder| folder.token != plan.token)
+                || model
+                    .device
+                    .as_ref()
+                    .is_none_or(|device| pseudonym(device) != plan.job.source)
+            {
+                return Err("Исходные данные плана изменились".into());
+            }
+            plan
+        };
+        if self.running.swap(true, Ordering::AcqRel) {
+            return Err("Копирование уже идёт".into());
+        }
+        if let Err(error) = self.store.lock().unwrap().add_job(&plan.job, &plan.files) {
+            self.running.store(false, Ordering::Release);
+            return Err(error);
+        }
+        self.launch(plan.job);
+        Ok(())
+    }
+
+    pub fn resume(self: &Arc<Self>, id: String) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            return Err("Копирование уже идёт".into());
+        }
+        let job = self.store.lock().unwrap().job(&id)?;
+        let rows = self.store.lock().unwrap().files(&id)?;
+        if rows
+            .iter()
+            .all(|row| matches!(row.state.as_str(), "committed" | "existing"))
+        {
+            self.store.lock().unwrap().set_job(&id, "finished")?;
+            self.model.lock().unwrap().job = Some(id);
+            self.emit("finished");
+            return Ok(());
+        }
+        let replacements = {
+            let model = self.model.lock().unwrap();
+            let current = model.device.as_ref().ok_or("Подключите исходный телефон")?;
+            if pseudonym(current) != job.source {
+                return Err("Подключите исходный телефон".into());
+            }
+            if model.state != "ready" {
+                return Err("Дождитесь обхода исходного телефона".into());
+            }
+            let mut index: HashMap<&str, Option<&luciveho_protocol::Resource>> = HashMap::new();
+            for (_, resources) in model.catalog.resources() {
+                for resource in resources {
+                    if let Some(key) = &resource.persistent_id {
+                        index
+                            .entry(key)
+                            .and_modify(|candidate| *candidate = None)
+                            .or_insert(Some(resource));
+                    }
+                }
+            }
+            let mut replacements = vec![];
+            for mut row in rows
+                .into_iter()
+                .filter(|row| !matches!(row.state.as_str(), "committed" | "existing" | "prepared"))
+            {
+                let resource = row
+                    .key
+                    .as_deref()
+                    .and_then(|key| index.get(key))
+                    .copied()
+                    .flatten()
+                    .filter(|resource| {
+                        resource.name == row.name
+                            && resource.captured == row.date
+                            && resource.bytes == row.expected
+                    })
+                    .ok_or("Часть ресурсов изменилась или недоступна. Выберите их заново")?;
+                row.object_id = resource.id.clone();
+                replacements.push(row);
+            }
+            replacements
+        };
+        if self.running.swap(true, Ordering::AcqRel) {
+            return Err("Копирование уже идёт".into());
+        }
+        for row in replacements {
+            if let Err(error) = self.store.lock().unwrap().put_file(&id, &row) {
+                self.running.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
+        self.launch(job);
+        Ok(())
+    }
+
+    fn launch(self: &Arc<Self>, job: Job) {
+        self.control.store(RUN, Ordering::Release);
+        self.model.lock().unwrap().job = Some(job.id.clone());
+        self.emit("progress");
+        let engine = self.clone();
+        std::thread::spawn(move || {
+            let result = {
+                let mut guard = engine.host.lock().unwrap();
+                if let Some(host) = guard.as_mut() {
+                    import::execute(
+                        &engine.store,
+                        &job,
+                        host,
+                        &engine.control,
+                        |current| {
+                            if engine.config.fixture {
+                                let fault = engine.config.checkpoint.as_deref();
+                                if matches!(
+                                    (fault, current),
+                                    (Some("writing"), Checkpoint::Writing)
+                                        | (Some("prepared"), Checkpoint::Prepared)
+                                        | (Some("published"), Checkpoint::Published)
+                                ) {
+                                    std::process::exit(89);
+                                }
+                            }
+                            Ok(())
+                        },
+                        || engine.emit("progress"),
+                    )
+                } else {
+                    Err("Источник отключён".into())
+                }
+            };
+            if result.is_err() {
+                let _ = engine.store.lock().unwrap().set_job(&job.id, "interrupted");
+            }
+            if engine
+                .host
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|host| !host.healthy())
+            {
+                engine.disconnect();
+            }
+            engine.running.store(false, Ordering::Release);
+            let _ = engine.refresh_copied();
+            engine.emit("finished");
+        });
+    }
+
+    pub fn stop_job(&self, cancel: bool) -> Result<()> {
+        if !self.running.load(Ordering::Acquire) {
+            return Err("Копирование уже остановлено".into());
+        }
+        self.control
+            .store(if cancel { CANCEL } else { PAUSE }, Ordering::Release);
+        Ok(())
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "luciveho"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+luciveho-protocol.workspace = true
+luciveho-core.workspace = true
+luciveho-store.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+luciveho-source.workspace = true
+sha2.workspace = true
+uuid = { version = "1", features = ["v4"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif"] }
+
+[features]
+test-source = []
+
+[target.'cfg(windows)'.dependencies]
+luciveho-platform-windows = { path = "../crates/platform-windows" }

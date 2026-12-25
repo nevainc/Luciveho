@@ -1,0 +1,107 @@
+use luciveho_protocol::{BLOCK, Frame, Reply, Request, receive, send};
+use luciveho_source::{Result, Source, SourceError};
+use std::io::{self, BufReader, BufWriter};
+
+fn source() -> Result<Box<dyn Source>> {
+    #[cfg(feature = "fake-source")]
+    if let Some(root) = std::env::var_os("LUCIVEHO_FIXTURES") {
+        let mass = std::env::var("LUCIVEHO_MASS")
+            .ok()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or_default();
+        let fault = std::env::var("LUCIVEHO_FAULT").ok();
+        return Ok(Box::new(luciveho_source::fake::FakeSource::new(
+            std::path::Path::new(&root),
+            mass,
+            fault,
+        )?));
+    }
+    luciveho_source_wpd::create()
+}
+
+fn handle(src: &mut dyn Source, request: Request, binary: &mut Vec<u8>) -> Result<Reply> {
+    Ok(match request {
+        Request::Discover => Reply::Devices {
+            devices: src.discover()?,
+        },
+        Request::Open { id } => Reply::Opened {
+            device: src.open_read_only(&id)?,
+        },
+        Request::Enumerate { cursor, limit } => {
+            if !(1..=512).contains(&limit) {
+                return Err(SourceError::new("limit", "Недопустимый размер страницы"));
+            }
+            let page = src.enumerate(cursor, limit)?;
+            Reply::Page {
+                resources: page.resources,
+                next: page.next,
+                partial: page.partial,
+            }
+        }
+        Request::Metadata { ids } => Reply::Metadata {
+            resources: src.metadata(&ids)?,
+        },
+        Request::Thumbnail { id, large } => {
+            *binary = src.thumbnail(&id, large)?;
+            Reply::Image
+        }
+        Request::BeginRead { id } => {
+            src.begin_read(&id)?;
+            Reply::Ok
+        }
+        Request::NextBlock => {
+            binary.resize(BLOCK, 0);
+            let count = src.next_block(binary)?;
+            binary.truncate(count);
+            if count == 0 { Reply::End } else { Reply::Block }
+        }
+        Request::Cancel => {
+            src.cancel();
+            Reply::Ok
+        }
+        Request::Close => {
+            src.close();
+            Reply::Ok
+        }
+    })
+}
+
+fn main() -> io::Result<()> {
+    let mut source = source();
+    let mut input = BufReader::new(io::stdin().lock());
+    let mut output = BufWriter::new(io::stdout().lock());
+    let mut binary = Vec::new();
+    let mut session = None;
+    let mut last_request = 0;
+    loop {
+        let (frame, body) = match receive::<Request>(&mut input) {
+            Ok(frame) => frame,
+            Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !body.is_empty()
+            || frame.request <= last_request
+            || *session.get_or_insert(frame.session) != frame.session
+        {
+            return Err(io::Error::other("invalid request"));
+        }
+        last_request = frame.request;
+        binary.clear();
+        let reply = match source.as_mut() {
+            Ok(src) => handle(src.as_mut(), frame.message, &mut binary),
+            Err(error) => Err(SourceError::new(&error.code, &error.detail)),
+        }
+        .unwrap_or_else(|error| {
+            binary.clear();
+            Reply::Error {
+                code: error.code,
+                detail: error.detail,
+            }
+        });
+        send(
+            &mut output,
+            &Frame::new(frame.session, frame.request, reply),
+            &binary,
+        )?;
+    }
+}
