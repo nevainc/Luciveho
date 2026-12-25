@@ -14,13 +14,18 @@ struct Rule {
     copied: HashSet<String>,
 }
 
+fn matches_kind(filter: Option<Kind>, kind: Kind) -> bool {
+    filter.map_or(kind != Kind::Sidecar, |wanted| wanted == kind)
+}
+
 impl Selection {
     fn has(&self, id: &str, kind: Kind) -> bool {
         self.includes.contains(id)
             || (!self.excludes.contains(id)
-                && self.rule.as_ref().is_some_and(|rule| {
-                    rule.kind.is_none_or(|value| value == kind) && !rule.copied.contains(id)
-                }))
+                && self
+                    .rule
+                    .as_ref()
+                    .is_some_and(|rule| matches_kind(rule.kind, kind) && !rule.copied.contains(id)))
     }
 
     fn set(&mut self, id: String, yes: bool) {
@@ -143,7 +148,7 @@ impl Catalog {
                 .entries
                 .values()
                 .filter(|entry| {
-                    filter.kind.is_none_or(|kind| entry.asset.kind == kind)
+                    matches_kind(filter.kind, entry.asset.kind)
                         && (!filter.new_only || !self.copied.contains(&entry.asset.id))
                 })
                 .collect();
@@ -487,6 +492,33 @@ mod tests {
             duration: None,
         }
     }
+    #[test]
+    fn unrelated_sidecars_require_explicit_selection() {
+        let photo = resource(1, Kind::Photo);
+        let unlinked = resource(2, Kind::Sidecar);
+        let mut linked = resource(3, Kind::Sidecar);
+        linked.group = Some(photo.id.clone());
+        let mut catalog = Catalog::default();
+        catalog.insert(vec![photo, unlinked, linked]);
+        let gallery = catalog.query(Filter::default());
+        let gallery_selection = catalog
+            .select(Select::All, gallery.id, gallery.revision)
+            .unwrap();
+        assert_eq!(
+            (
+                gallery.count,
+                gallery_selection.count,
+                gallery_selection.files
+            ),
+            (1, 1, 2)
+        );
+        let sidecars = catalog.query(Filter {
+            kind: Some(Kind::Sidecar),
+            new_only: false,
+        });
+        assert_eq!((sidecars.count, sidecars.selection.hidden), (1, 1));
+    }
+
     #[test]
     fn all_tracks_original_filter_and_exclusions_across_batches() {
         let mut c = Catalog::default();

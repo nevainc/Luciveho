@@ -132,3 +132,41 @@ test('Prism releases viewer filters and holds heap after repeated scrolls', asyn
   console.log(measurement);
   expect(after-warm).toBeLessThan(8*1024*1024);
 });
+
+test('range, keyboard, day and marquee preserve selection semantics', async ({page}) => {
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto('/?prism');
+  const multi = process.platform === 'darwin' ? 'Meta' : 'Control';
+  const tiles = page.locator('.tile[data-asset]');
+  await expect(tiles.nth(4)).toBeVisible();
+  await tiles.nth(0).click();
+  await tiles.nth(2).click({modifiers:['Shift']});
+  await expect(page.locator('.dock')).toContainText('Выбрано 3');
+  await tiles.nth(4).click({modifiers:[multi,'Shift']});
+  await expect(page.locator('.dock')).toContainText('Выбрано 5');
+  await page.keyboard.press(multi + '+Space');
+  await expect(page.locator('.dock')).toContainText('Выбрано 4');
+  await page.getByRole('button',{name:'Выбрать день',exact:true}).first().click();
+  await expect(page.locator('.dock')).toContainText('Выбрано 10');
+  await page.getByRole('button',{name:'Выбрать день',exact:true}).first().click();
+  await expect(page.locator('.dock')).toHaveCount(0);
+
+  const first = (await tiles.nth(0).boundingBox())!;
+  const second = (await tiles.nth(1).boundingBox())!;
+  const x = first.x - 6;
+  const y = first.y - 6;
+  const endX = second.x + 12;
+  const endY = first.y + 35;
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  await page.mouse.move(endX,endY,{steps:10});
+  await page.mouse.up();
+  await expect(page.locator('.dock')).toContainText('Выбрано 2');
+  await page.keyboard.down(multi);
+  await page.mouse.move(x,y);
+  await page.mouse.down();
+  await page.mouse.move(endX,endY,{steps:10});
+  await page.mouse.up();
+  await page.keyboard.up(multi);
+  await expect(page.locator('.dock')).toHaveCount(0);
+});

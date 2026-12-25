@@ -127,3 +127,25 @@ fn process_exit_without_end_is_read_failure() {
         "disconnected"
     );
 }
+
+#[test]
+fn response_from_other_session_or_previous_request_is_ignored() {
+    let mut host = spawn("stale", 2_000);
+    let (
+        Reply::Page {
+            resources, next, ..
+        },
+        body,
+    ) = host
+        .call(Request::Enumerate {
+            cursor: 0,
+            limit: 8,
+        })
+        .unwrap()
+    else {
+        panic!("received an obsolete response");
+    };
+    assert_eq!(resources.len(), 8);
+    assert!(next.is_some());
+    assert!(body.is_empty());
+}

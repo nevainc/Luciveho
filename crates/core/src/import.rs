@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -184,9 +184,8 @@ pub fn count_stream(
     Ok(length)
 }
 
-fn write_stream(
-    mut file: File,
-    path: &Path,
+fn copy_once(
+    file: &mut File,
     row: &FileEntry,
     stream: &mut dyn Stream,
     limit: u64,
@@ -198,7 +197,7 @@ fn write_stream(
     let mut transferred = 0u64;
     let result = count_stream(
         stream,
-        &mut file,
+        file,
         limit.min(row.expected.unwrap_or(limit)),
         control,
         |bytes| {
@@ -219,9 +218,39 @@ fn write_stream(
     {
         return Err("Полученная длина не совпала с ожидаемой".into());
     }
+    Ok((length, format!("{:x}", digest.finalize())))
+}
+
+fn write_stream(
+    mut file: File,
+    path: &Path,
+    row: &FileEntry,
+    stream: &mut dyn Stream,
+    limit: u64,
+    control: &AtomicU8,
+    progress: &mut impl FnMut(u64),
+) -> Result<(u64, String)> {
+    let first = copy_once(&mut file, row, stream, limit, control, progress);
+    let (length, hash) = match first {
+        Err(error)
+            if control.load(Ordering::Acquire) == RUN
+                && error
+                    .downcast_ref::<luciveho_source::SourceError>()
+                    .is_some_and(|e| e.code == "busy") =>
+        {
+            file.set_len(0)?;
+            file.rewind()?;
+            progress(0);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            if control.load(Ordering::Acquire) != RUN {
+                return Err("Копирование остановлено".into());
+            }
+            copy_once(&mut file, row, stream, limit, control, progress)?
+        }
+        other => other?,
+    };
     file.sync_all()?;
     drop(file);
-    let hash = format!("{:x}", digest.finalize());
     let (local_size, local_hash) = file_hash(path)?;
     if (length, &hash) != (local_size, &local_hash) {
         return Err("Локальная проверка не совпала с полученным потоком".into());
@@ -563,8 +592,9 @@ pub fn execute(
             }
             let io = error.downcast_ref::<io::Error>();
             let source = error.downcast_ref::<luciveho_source::SourceError>();
-            let interrupted = source
-                .is_some_and(|error| matches!(error.code.as_str(), "disconnected" | "timeout"));
+            let interrupted = source.is_some_and(|error| {
+                matches!(error.code.as_str(), "disconnected" | "timeout" | "access")
+            });
             let disk_unavailable = io.is_some_and(|error| {
                 matches!(
                     error.kind(),

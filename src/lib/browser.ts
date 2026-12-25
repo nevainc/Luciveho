@@ -52,7 +52,7 @@ export async function call(command: string, args: Record<string, unknown>): Prom
     case 'history': return [];
     case 'query': {
       const filter = args.filter as Filter;
-      visible = all.filter((row) => !filter.kind || row.kind === filter.kind);
+      visible = all.filter((row) => filter.kind ? row.kind === filter.kind : row.kind !== 'sidecar');
       const days: View['days'] = [];
       visible.forEach((asset, index) => {
         const date = asset.date?.slice(0, 10) ?? null;

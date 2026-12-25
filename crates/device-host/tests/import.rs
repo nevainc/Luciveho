@@ -353,3 +353,55 @@ fn pause_finishes_started_file_and_cancel_preserves_unknown_part() {
     assert_eq!(fs::read(path).unwrap(), b"user's file");
     assert_eq!(store.lock().unwrap().status(&job.id).unwrap().copied, 1);
 }
+
+#[test]
+fn busy_resource_restarts_once_without_publishing_a_partial_copy() {
+    struct Busy<'a> {
+        host: &'a mut DeviceHost,
+        block: usize,
+        error_sent: bool,
+        opened: Vec<String>,
+    }
+    impl Stream for Busy<'_> {
+        fn begin(&mut self, id: &str) -> Result<()> {
+            self.opened.push(id.to_owned());
+            self.block = 0;
+            self.host.begin(id)
+        }
+
+        fn next(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+            self.block += 1;
+            if self.block == 2 && !self.error_sent {
+                self.error_sent = true;
+                return Err(luciveho_source::SourceError::new("busy", "test").into());
+            }
+            self.host.next(out)
+        }
+
+        fn cancel(&mut self) {
+            self.host.cancel();
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("copies");
+    fs::create_dir(&dest).unwrap();
+    let store = Mutex::new(Store::open(&dir.path().join("journal.sqlite")).unwrap());
+    let (mut host, resources) = start("");
+    let (job, rows) = job(&dest, &resources, false);
+    store.lock().unwrap().add_job(&job, &rows).unwrap();
+    let mut source = Busy {
+        host: &mut host,
+        block: 0,
+        error_sent: false,
+        opened: vec![],
+    };
+    run(&store, &job, &mut source);
+    assert_eq!(source.opened, ["p1", "p1", "p2"]);
+    assert_eq!(store.lock().unwrap().status(&job.id).unwrap().copied, 2);
+    assert_eq!(
+        fs::read(dest.join(&rows[0].name)).unwrap(),
+        fs::read(fixture_root().join("mockups/assets/media/124.jpg")).unwrap()
+    );
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 2);
+}

@@ -89,6 +89,9 @@ fn main() -> io::Result<()> {
     let mut binary = Vec::new();
     let mut session = None;
     let mut last_request = 0;
+    #[cfg(feature = "fake-source")]
+    let send_stale = std::env::var_os("LUCIVEHO_FIXTURES").is_some()
+        && std::env::var("LUCIVEHO_FAULT").is_ok_and(|value| value == "stale");
     loop {
         let (frame, body) = match receive::<Request>(&mut input) {
             Ok(frame) => frame,
@@ -114,6 +117,19 @@ fn main() -> io::Result<()> {
                 detail: error.detail,
             }
         });
+        #[cfg(feature = "fake-source")]
+        if send_stale {
+            send(
+                &mut output,
+                &Frame::new(frame.session.wrapping_add(1), frame.request, Reply::Ok),
+                &[],
+            )?;
+            send(
+                &mut output,
+                &Frame::new(frame.session, frame.request - 1, Reply::Ok),
+                &[],
+            )?;
+        }
         send(
             &mut output,
             &Frame::new(frame.session, frame.request, reply),

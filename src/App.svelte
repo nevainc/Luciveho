@@ -516,6 +516,8 @@
 {:else if submenu === 'filter'}
   <div class="popover filter-panel">
     <label><input type="checkbox" checked={filter.newOnly} onchange={(e) => {filter = {...filter,newOnly:e.currentTarget.checked}; void readView(false);}} /> Ещё не копировались</label>
+    <label><input type="checkbox" checked={filter.kind === 'sidecar'}
+      onchange={(e) => filterKind(e.currentTarget.checked ? 'sidecar' : null)} /> Сопутствующие файлы</label>
     <label><input type="checkbox" bind:checked={byMonth} /> Папки по годам и месяцам</label>
     <label><input type="checkbox" bind:checked={partial} /> Только найденные сейчас</label>
     <label><input type="checkbox" checked={optics} onchange={(e) => {optics = e.currentTarget.checked; useRefraction(optics);}} /> Преломление стекла</label>
