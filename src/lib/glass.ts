@@ -1,7 +1,11 @@
 const namespace = 'http://www.w3.org/2000/svg';
 let index = 0;
 export let refraction = typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
-export function useRefraction(value: boolean) { refraction = value; }
+const changes = new Set<() => void>();
+export function useRefraction(value: boolean) {
+  refraction = value;
+  changes.forEach((refresh) => refresh());
+}
 
 function svgNode(name: string, attrs: Record<string, string | number>, parent?: Node) {
   const node = document.createElementNS(namespace, name);
@@ -35,7 +39,7 @@ export function lens(width: number, height: number, radius: number, ctx: CanvasR
   ctx.putImageData(pixels, 0, 0);
 }
 
-export function glass(element: HTMLElement) {
+function install(element: HTMLElement) {
   if (!refraction || !CSS.supports('backdrop-filter', 'url(#lens)') ||
       matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)').matches) return;
   const id = 'prism-rim-' + index++;
@@ -75,5 +79,22 @@ export function glass(element: HTMLElement) {
     svg.remove();
     canvas.width = 0;
     element.style.removeProperty('--optics');
+  };
+}
+
+export function glass(element: HTMLElement) {
+  let cleanup: (() => void) | undefined;
+  const preference = matchMedia('(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)');
+  function refresh() {
+    cleanup?.();
+    cleanup = install(element);
+  }
+  refresh();
+  changes.add(refresh);
+  preference.addEventListener('change',refresh);
+  return () => {
+    cleanup?.();
+    changes.delete(refresh);
+    preference.removeEventListener('change',refresh);
   };
 }

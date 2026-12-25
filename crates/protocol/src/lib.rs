@@ -180,6 +180,7 @@ pub enum Select {
 #[serde(rename_all = "camelCase")]
 pub struct SelectionSummary {
     pub revision: u32,
+    pub tracks_new: bool,
     pub count: u32,
     pub hidden: u32,
     pub files: u32,

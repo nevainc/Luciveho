@@ -17,3 +17,6 @@ luciveho-core.workspace = true
 luciveho-store.workspace = true
 tempfile.workspace = true
 sha2.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

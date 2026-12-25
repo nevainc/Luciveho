@@ -14,9 +14,9 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
@@ -93,6 +93,7 @@ pub struct Engine {
     pub running: AtomicBool,
     scanning: AtomicBool,
     sequence: AtomicU32,
+    in_flight: AtomicU64,
     app: AppHandle,
 }
 
@@ -127,6 +128,7 @@ impl Engine {
             running: AtomicBool::new(false),
             scanning: AtomicBool::new(false),
             sequence: AtomicU32::new(0),
+            in_flight: AtomicU64::new(0),
             app,
             model: Mutex::new(Model {
                 catalog: Catalog::default(),
@@ -165,9 +167,15 @@ impl Engine {
                 model.job.clone(),
             )
         };
-        let job = job
+        let mut job = job
             .map(|id| self.store.lock().unwrap().status(&id))
             .transpose()?;
+        if let Some(job) = job.as_mut().filter(|job| job.state == "running") {
+            let copied = job.bytes.parse::<u64>().unwrap_or_default();
+            job.bytes = copied
+                .saturating_add(self.in_flight.load(Ordering::Acquire))
+                .to_string();
+        }
         Ok(Status {
             session_id: session.to_string(),
             sequence: self.sequence.load(Ordering::Acquire),
@@ -205,6 +213,11 @@ impl Engine {
                         .is_some_and(|e| e.code == "platform")
                 {
                     "waiting"
+                } else if error
+                    .downcast_ref::<luciveho_source::SourceError>()
+                    .is_some_and(|e| e.code == "busy")
+                {
+                    "busy"
                 } else {
                     "access"
                 }
@@ -323,7 +336,7 @@ impl Engine {
                     let model = engine.model.lock().unwrap();
                     (model.state.clone(), model.device.clone())
                 };
-                if matches!(state.as_str(), "waiting" | "access") {
+                if matches!(state.as_str(), "waiting" | "access" | "busy") {
                     engine.connect(None);
                 } else if let Some(device) = device {
                     let Ok(mut guard) = engine.host.try_lock() else {
@@ -567,7 +580,7 @@ impl Engine {
                 .path
                 .clone();
             let incomplete = model.state != "ready";
-            if incomplete && !allow_partial {
+            if incomplete && !allow_partial && (model.state != "scanning" || selection.tracks_new) {
                 return Err(
                     if model.catalog.tracks_new_batches() && model.state == "scanning" {
                         "Дождитесь конца обхода или выберите «Только найденные сейчас»"
@@ -639,6 +652,13 @@ impl Engine {
             return Err("Копирование уже идёт".into());
         }
         let job = self.store.lock().unwrap().job(&id)?;
+        if matches!(
+            job.state.as_str(),
+            "paused" | "running" | "queued" | "interrupted"
+        ) {
+            import::recover(&self.store, &job)?;
+            import::recheck_completed(&self.store, &job)?;
+        }
         let rows = self.store.lock().unwrap().files(&id)?;
         if rows
             .iter()
@@ -710,6 +730,7 @@ impl Engine {
         self.emit("progress");
         let engine = self.clone();
         std::thread::spawn(move || {
+            let mut last_update = Instant::now();
             let result = {
                 let mut guard = engine.host.lock().unwrap();
                 if let Some(host) = guard.as_mut() {
@@ -732,12 +753,19 @@ impl Engine {
                             }
                             Ok(())
                         },
-                        || engine.emit("progress"),
+                        |bytes| {
+                            engine.in_flight.store(bytes, Ordering::Release);
+                            if last_update.elapsed() >= Duration::from_millis(150) {
+                                last_update = Instant::now();
+                                engine.emit("progress");
+                            }
+                        },
                     )
                 } else {
                     Err("Источник отключён".into())
                 }
             };
+            engine.in_flight.store(0, Ordering::Release);
             if result.is_err() {
                 let _ = engine.store.lock().unwrap().set_job(&job.id, "interrupted");
             }
@@ -754,6 +782,16 @@ impl Engine {
             let _ = engine.refresh_copied();
             engine.emit("finished");
         });
+    }
+
+    pub fn discard(&self, id: &str) -> Result<()> {
+        if self.running.load(Ordering::Acquire) {
+            return Err("Сначала остановите копирование".into());
+        }
+        let job = self.store.lock().unwrap().job(id)?;
+        import::discard(&self.store, &job)?;
+        self.emit("finished");
+        Ok(())
     }
 
     pub fn stop_job(&self, cancel: bool) -> Result<()> {

@@ -256,18 +256,13 @@ impl Catalog {
                     return Err("Кадр отсутствует");
                 }
                 let already_selected = self.selection.has(&id, self.entries[&id].asset.kind);
-                let last_anchor = self.selection.anchor.as_ref() == Some(&id);
                 let next = Selection {
                     anchor: Some(id.clone()),
                     includes: HashSet::from([id]),
                     ..Selection::default()
                 };
-                if !last_anchor || self.previous_click.is_none() {
-                    let old = std::mem::replace(&mut self.selection, next);
-                    self.previous_click = already_selected.then_some(old);
-                } else {
-                    self.selection = next;
-                }
+                let old = std::mem::replace(&mut self.selection, next);
+                self.previous_click = already_selected.then_some(old);
             }
             Select::Toggle { id } => {
                 if !view.positions.contains_key(&id) {
@@ -388,6 +383,7 @@ impl Catalog {
     pub fn summary(&self) -> SelectionSummary {
         let mut summary = SelectionSummary {
             revision: self.selection_revision,
+            tracks_new: self.selection.rule.is_some(),
             ..SelectionSummary::default()
         };
         let mut bytes = 0u64;

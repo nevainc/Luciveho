@@ -1,9 +1,14 @@
+use std::fs::File;
 pub struct Volume {
     pub id: String,
     pub free: u64,
     pub max_file: u64,
 }
-use std::{io, os::windows::ffi::OsStrExt, path::Path};
+use std::{
+    io,
+    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    path::Path,
+};
 use windows::{
     Win32::Storage::FileSystem::{
         GetDiskFreeSpaceExW, GetVolumeInformationW, GetVolumePathNameW, MOVEFILE_WRITE_THROUGH,
@@ -74,4 +79,18 @@ pub fn publish(temp: &Path, target: &Path) -> io::Result<()> {
         )
     }
     .map_err(error)
+}
+
+pub fn file_identity(file: &File) -> io::Result<String> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle},
+    };
+    let mut information = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut information) }
+        .map_err(error)?;
+    Ok(format!(
+        "{:08x}:{:08x}{:08x}",
+        information.dwVolumeSerialNumber, information.nFileIndexHigh, information.nFileIndexLow
+    ))
 }

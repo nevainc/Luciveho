@@ -1976,6 +1976,7 @@ dependencies = [
 name = "luciveho-device"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "luciveho-core",
  "luciveho-protocol",
  "luciveho-source",

@@ -25,6 +25,14 @@ for (const [width,height] of [[1440,900],[1366,768]]) {
       } else {
         await expect(page.locator('.dock')).toContainText('7 файлов, 186 МБ');
         await expect(page.locator('.tile img').first()).toBeVisible();
+        await expect(page.locator('.stack img')).toHaveCount(3);
+        await expect.poll(() => page.locator('.virtual-line .tile').evaluateAll((tiles) => {
+          const inView = tiles.filter((tile) => tile.getBoundingClientRect().top < innerHeight);
+          return inView.length >= 15 && inView.every((tile) => {
+            const image = tile.querySelector('img');
+            return image?.complete && image.naturalWidth > 0;
+          });
+        })).toBe(true);
       }
       await expect.poll(() => page.locator(viewer ? '.film' : '.dock').evaluate((e) => getComputedStyle(e).getPropertyValue('--optics'))).toContain('url(');
       await page.evaluate(async () => { await Promise.all([...document.images].map((image) => image.decode().catch(() => {}))); });
@@ -36,7 +44,7 @@ for (const [width,height] of [[1440,900],[1366,768]]) {
       const rate = pixels / (width * height);
       console.log(scene,width,height,`difference ${(100*rate).toFixed(2)}%`);
       await writeFile(join(directory,`prism-${scene}-${width}-diff.png`),PNG.sync.write(diff));
-      expect(rate).toBeLessThan(.24);
+      expect(rate).toBeLessThan(.04);
       if (viewer) {
         await page.keyboard.press('Escape');
         await expect(page.locator('.viewer')).toHaveCount(0);
@@ -77,4 +85,50 @@ test('100000 records stay virtual while scrolling and selecting', async ({page})
   await page.getByRole('button',{name:'Увеличить миниатюры'}).click();
   await expect(page.locator('.dock')).toContainText(/100\s000/);
   await expect(page.locator('.tile .placeholder').first()).toContainText('Превью недоступно');
+});
+
+test('Prism releases viewer filters and holds heap after repeated scrolls', async ({page},testInfo) => {
+  await page.setViewportSize({width:1440,height:900});
+  await page.goto('/?prism');
+  await expect(page.locator('.dock')).toBeVisible();
+  const cdp = await page.context().newCDPSession(page);
+  async function heap() {
+    await cdp.send('HeapProfiler.collectGarbage');
+    return (await cdp.send('Runtime.getHeapUsage')).usedSize;
+  }
+  async function sampleFrames() {
+    return page.locator('.gallery').evaluate(async (gallery) => {
+      const times: number[] = [];
+      let previous = await new Promise<number>(requestAnimationFrame);
+      for (let i = 0; i < 50; i++) {
+        gallery.scrollTop = (i < 25 ? i : 50-i) * 55;
+        const now = await new Promise<number>(requestAnimationFrame);
+        times.push(now - previous);
+        previous = now;
+      }
+      gallery.scrollTop = 0;
+      times.sort((a,b) => a-b);
+      return times[Math.ceil(times.length * .95)-1];
+    });
+  }
+  const refraction = await sampleFrames();
+  const warm = await heap();
+  for (let pass = 0; pass < 6; pass++) {
+    await page.getByRole('button',{name:'IMG_8376.JPG',exact:true}).dblclick();
+    await expect(page.locator('.viewer .shot')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('svg filter')).toHaveCount(1);
+  }
+  await page.getByRole('button',{name:'Фильтры и настройки копирования'}).click();
+  await page.getByRole('checkbox',{name:'Преломление стекла'}).uncheck();
+  await page.getByRole('button',{name:'Готово'}).click();
+  await expect(page.locator('svg filter')).toHaveCount(0);
+  const frost = await sampleFrames();
+  const after = await heap();
+  const measurement = {refractionP95Ms:refraction, frostP95Ms:frost, warmHeapBytes:warm, afterHeapBytes:after};
+  const directory = process.env.LUCIVEHO_SCREENSHOTS ?? testInfo.outputDir;
+  await mkdir(directory,{recursive:true});
+  await writeFile(join(directory,'chromium-rendering.json'),JSON.stringify(measurement,null,2)+'\n');
+  console.log(measurement);
+  expect(after-warm).toBeLessThan(8*1024*1024);
 });

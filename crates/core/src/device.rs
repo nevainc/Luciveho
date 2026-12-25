@@ -15,6 +15,8 @@ static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 
 pub struct DeviceHost {
     child: Child,
+    #[cfg(windows)]
+    _lifetime: luciveho_platform_windows::ChildLifetime,
     input: BufWriter<ChildStdin>,
     responses: Receiver<std::io::Result<(Frame<Reply>, Vec<u8>)>>,
     session: u64,
@@ -37,6 +39,15 @@ impl DeviceHost {
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
+        #[cfg(windows)]
+        let lifetime = match luciveho_platform_windows::ChildLifetime::bind(&child) {
+            Ok(lifetime) => lifetime,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error.into());
+            }
+        };
         let input = BufWriter::new(child.stdin.take().expect("piped stdin"));
         let mut output = BufReader::new(child.stdout.take().expect("piped stdout"));
         let (tx, responses) = mpsc::sync_channel(2);
@@ -51,6 +62,8 @@ impl DeviceHost {
         });
         Ok(Self {
             child,
+            #[cfg(windows)]
+            _lifetime: lifetime,
             input,
             responses,
             session: NEXT_SESSION.fetch_add(1, Ordering::Relaxed),

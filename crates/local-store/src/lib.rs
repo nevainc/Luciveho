@@ -29,6 +29,8 @@ pub struct FileEntry {
     pub expected: Option<u64>,
     pub state: String,
     pub temp: Option<String>,
+    #[serde(default)]
+    pub temp_owner: Option<String>,
     pub destination: Option<String>,
     pub length: Option<u64>,
     pub hash: Option<String>,
@@ -195,7 +197,7 @@ impl Store {
                     status.existing += 1;
                     group.1 += 1;
                 }
-                "failed" => status.failed += 1,
+                _ if file.state == "failed" || file.error.is_some() => status.failed += 1,
                 _ => {}
             }
             if let Some(error) = &file.error {

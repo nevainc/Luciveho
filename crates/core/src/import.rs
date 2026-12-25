@@ -3,7 +3,7 @@ use luciveho_protocol::{BLOCK, Reply, Request, Resource};
 use luciveho_store::{FileEntry, Job, Result, Store};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -102,6 +102,7 @@ pub fn new_job(
                 expected: resource.bytes,
                 state: "pending".into(),
                 temp: None,
+                temp_owner: None,
                 destination: None,
                 length: None,
                 hash: None,
@@ -160,7 +161,7 @@ pub fn count_stream(
     let mut bytes = Vec::new();
     let mut length = 0u64;
     loop {
-        if control.load(Ordering::Acquire) != RUN {
+        if control.load(Ordering::Acquire) == CANCEL {
             stream.cancel();
             return Err("Копирование остановлено".into());
         }
@@ -190,15 +191,21 @@ fn write_stream(
     stream: &mut dyn Stream,
     limit: u64,
     control: &AtomicU8,
+    progress: &mut impl FnMut(u64),
 ) -> Result<(u64, String)> {
     stream.begin(&row.object_id)?;
     let mut digest = Sha256::new();
+    let mut transferred = 0u64;
     let result = count_stream(
         stream,
         &mut file,
         limit.min(row.expected.unwrap_or(limit)),
         control,
-        |bytes| digest.update(bytes),
+        |bytes| {
+            digest.update(bytes);
+            transferred += bytes.len() as u64;
+            progress(transferred);
+        },
     );
     let length = match result {
         Ok(length) => length,
@@ -244,11 +251,20 @@ fn own_temp(root: &Path, row: &FileEntry) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
+fn owned(path: &Path, row: &FileEntry) -> bool {
+    let Some(owner) = &row.temp_owner else {
+        return false;
+    };
+    disk::regular(path)
+        .and_then(|file| disk::file_identity(&file))
+        .is_ok_and(|identity| &identity == owner)
+}
+
 fn cleanup_temp(root: &Path, row: &FileEntry) -> Result<()> {
     if let Some(path) = own_temp(root, row)? {
         match path.symlink_metadata() {
-            Ok(info) if info.is_file() && !info.file_type().is_symlink() => fs::remove_file(path)?,
-            Ok(_) => return Err("Временный файл был подменён".into()),
+            Ok(_) if owned(&path, row) => fs::remove_file(path)?,
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -278,6 +294,7 @@ pub fn recover(store: &Mutex<Store>, job: &Job) -> Result<()> {
         if !temp_exists && matches(&target, &row) {
             row.state = "committed".into();
             row.temp = None;
+            row.temp_owner = None;
             row.error = None;
             store.lock().unwrap().put_file(&job.id, &row)?;
         }
@@ -285,30 +302,78 @@ pub fn recover(store: &Mutex<Store>, job: &Job) -> Result<()> {
     Ok(())
 }
 
-fn choose_names(folder: &Path, rows: &[FileEntry], start: u32) -> Result<Vec<PathBuf>> {
-    let occupied: HashSet<_> = fs::read_dir(folder)?
+fn occupied_names(folder: &Path) -> io::Result<HashSet<String>> {
+    fs::read_dir(folder)?
         .map(|entry| entry.map(|e| e.file_name().to_string_lossy().to_lowercase()))
-        .collect::<io::Result<_>>()?;
-    for suffix in start..100_000 {
+        .collect()
+}
+
+fn choose_names(
+    folder: &Path,
+    rows: &[FileEntry],
+    occupied: &HashSet<String>,
+) -> Result<Vec<PathBuf>> {
+    for suffix in 1..100_000 {
         let mut names = HashSet::new();
-        let paths: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                let name = disk::numbered(&row.name, suffix);
-                folder.join(name)
-            })
-            .collect();
-        if paths.iter().all(|path| {
-            let key = path.file_name().unwrap().to_string_lossy().to_lowercase();
-            !occupied.contains(&key) && names.insert(key)
-        }) {
-            return Ok(paths);
+        let mut paths = Vec::with_capacity(rows.len());
+        for row in rows {
+            let mut variant = suffix;
+            loop {
+                let name = disk::numbered(&row.name, variant);
+                let key = name.to_lowercase();
+                if occupied.contains(&key) {
+                    break;
+                }
+                if names.insert(key) {
+                    paths.push(folder.join(name));
+                    break;
+                }
+                variant += 1;
+            }
         }
-        if names.is_empty() {
-            continue;
+        if paths.len() == rows.len() {
+            return Ok(paths);
         }
     }
     Err("Не удалось подобрать свободные имена комплекта".into())
+}
+
+pub fn recheck_completed(store: &Mutex<Store>, job: &Job) -> Result<()> {
+    let root = Path::new(&job.folder);
+    if disk::volume(root)?.id != job.volume {
+        return Err("Подключите исходный том".into());
+    }
+    let rows = store.lock().unwrap().files(&job.id)?;
+    for mut row in rows.into_iter().filter(|row| !active(row)) {
+        let valid = row
+            .destination
+            .as_deref()
+            .and_then(|p| disk::path_in(root, p).ok())
+            .is_some_and(|path| matches(&path, &row));
+        if !valid {
+            row.state = "pending".into();
+            row.destination = None;
+            row.error = None;
+            store.lock().unwrap().put_file(&job.id, &row)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn discard(store: &Mutex<Store>, job: &Job) -> Result<()> {
+    recover(store, job)?;
+    let root = Path::new(&job.folder);
+    let rows = store.lock().unwrap().files(&job.id)?;
+    for mut row in rows.into_iter().filter(active) {
+        cleanup_temp(root, &row)?;
+        row.temp = None;
+        row.temp_owner = None;
+        row.error = None;
+        row.state = "cancelled".into();
+        store.lock().unwrap().put_file(&job.id, &row)?;
+    }
+    store.lock().unwrap().set_job(&job.id, "cancelled")?;
+    Ok(())
 }
 
 fn active(row: &FileEntry) -> bool {
@@ -323,16 +388,22 @@ fn write_group(
     stream: &mut dyn Stream,
     control: &AtomicU8,
     checkpoint: &mut impl FnMut(Checkpoint) -> Result<()>,
+    progress: &mut impl FnMut(u64),
+    directories: &mut HashMap<PathBuf, HashSet<String>>,
 ) -> Result<()> {
     let volume = disk::volume(root)?;
     if volume.id != job.volume {
-        return Err("Подключите исходный том".into());
+        return Err(io::Error::new(io::ErrorKind::NotFound, "Подключите исходный том").into());
     }
     let folder = disk::subfolder(
         root,
         rows.first().and_then(|row| row.date.as_deref()),
         job.by_month,
     )?;
+    if !directories.contains_key(&folder) {
+        directories.insert(folder.clone(), occupied_names(&folder)?);
+    }
+    let occupied = directories.get_mut(&folder).expect("directory names");
     let needed: u64 = rows
         .iter()
         .filter(|row| active(row) && row.state != "prepared")
@@ -353,12 +424,15 @@ fn write_group(
         if control.load(Ordering::Acquire) != RUN {
             return Err("Копирование остановлено".into());
         }
-        if row.state == "prepared" && own_temp(root, row)?.is_some_and(|temp| matches(&temp, row)) {
+        if row.state == "prepared"
+            && own_temp(root, row)?.is_some_and(|temp| owned(&temp, row) && matches(&temp, row))
+        {
             continue;
         }
         cleanup_temp(root, row)?;
         let temp = folder.join(format!(".luciveho-{}.part", Uuid::new_v4()));
         row.temp = Some(temp.to_str().ok_or("Недопустимый путь")?.into());
+        row.temp_owner = None;
         row.destination = None;
         row.length = None;
         row.hash = None;
@@ -369,8 +443,11 @@ fn write_group(
             .write(true)
             .create_new(true)
             .open(&temp)?;
+        row.temp_owner = Some(disk::file_identity(&file)?);
+        store.lock().unwrap().put_file(&job.id, row)?;
         checkpoint(Checkpoint::Writing)?;
-        let (length, hash) = write_stream(file, &temp, row, stream, volume.max_file, control)?;
+        let (length, hash) =
+            write_stream(file, &temp, row, stream, volume.max_file, control, progress)?;
         row.length = Some(length);
         row.hash = Some(hash);
         row.state = "prepared".into();
@@ -390,6 +467,7 @@ fn write_group(
                     store.lock().unwrap().put_file(&job.id, row)?;
                     cleanup_temp(root, row)?;
                     row.temp = None;
+                    row.temp_owner = None;
                     break;
                 }
             }
@@ -407,7 +485,7 @@ fn write_group(
             break;
         }
         if !chosen {
-            let names = choose_names(&folder, &pending, 1)?;
+            let names = choose_names(&folder, &pending, occupied)?;
             for (row, path) in rows.iter_mut().filter(|row| active(row)).zip(names) {
                 row.destination = Some(path.to_str().ok_or("Недопустимый путь")?.into());
                 store.lock().unwrap().put_file(&job.id, row)?;
@@ -416,7 +494,7 @@ fn write_group(
         checkpoint(Checkpoint::Prepared)?;
         let mut collision = false;
         for row in rows.iter_mut().filter(|row| active(row)) {
-            if control.load(Ordering::Acquire) != RUN {
+            if control.load(Ordering::Acquire) == CANCEL {
                 return Err("Копирование остановлено".into());
             }
             let temp = own_temp(root, row)?.ok_or("Временный файл отсутствует")?;
@@ -425,8 +503,13 @@ fn write_group(
                 row.destination.as_deref().ok_or("Путь не подготовлен")?,
             )?;
             match disk::publish(&temp, &target) {
-                Ok(()) => {}
+                Ok(()) => {
+                    if let Some(name) = target.file_name() {
+                        occupied.insert(name.to_string_lossy().to_lowercase());
+                    }
+                }
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    *occupied = occupied_names(&folder)?;
                     collision = true;
                     break;
                 }
@@ -435,6 +518,7 @@ fn write_group(
             checkpoint(Checkpoint::Published)?;
             row.state = "committed".into();
             row.temp = None;
+            row.temp_owner = None;
             store.lock().unwrap().put_file(&job.id, row)?;
         }
         if !collision {
@@ -451,18 +535,29 @@ pub fn execute(
     stream: &mut dyn Stream,
     control: &AtomicU8,
     mut checkpoint: impl FnMut(Checkpoint) -> Result<()>,
-    mut report: impl FnMut(),
+    mut report: impl FnMut(u64),
 ) -> Result<()> {
     recover(store, job)?;
     let root = Path::new(&job.folder);
     let mut rows = store.lock().unwrap().files(&job.id)?;
     store.lock().unwrap().set_job(&job.id, "running")?;
     let mut state = "finished";
+    let mut directories = HashMap::new();
     for group in rows.chunk_by_mut(|left, right| left.item == right.item) {
         if control.load(Ordering::Acquire) != RUN {
             break;
         }
-        if let Err(error) = write_group(store, job, root, group, stream, control, &mut checkpoint) {
+        if let Err(error) = write_group(
+            store,
+            job,
+            root,
+            group,
+            stream,
+            control,
+            &mut checkpoint,
+            &mut report,
+            &mut directories,
+        ) {
             if control.load(Ordering::Acquire) != RUN {
                 break;
             }
@@ -491,7 +586,7 @@ pub fn execute(
                 break;
             }
         }
-        report();
+        report(0);
     }
     match control.load(Ordering::Acquire) {
         PAUSE => state = "paused",
@@ -500,6 +595,7 @@ pub fn execute(
             for row in rows.iter_mut().filter(|row| active(row)) {
                 cleanup_temp(root, row)?;
                 row.temp = None;
+                row.temp_owner = None;
                 row.state = "cancelled".into();
                 store.lock().unwrap().put_file(&job.id, row)?;
             }
@@ -507,6 +603,6 @@ pub fn execute(
         _ => {}
     }
     store.lock().unwrap().set_job(&job.id, state)?;
-    report();
+    report(0);
     Ok(())
 }

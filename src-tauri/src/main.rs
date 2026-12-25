@@ -132,6 +132,12 @@ async fn resume(state: StateRef<'_>, id: String) -> Result<()> {
 }
 
 #[tauri::command]
+async fn discard(state: StateRef<'_>, id: String) -> Result<()> {
+    let engine = state.inner().clone();
+    background(move || engine.discard(&id)).await
+}
+
+#[tauri::command]
 fn stop_job(state: StateRef<'_>, cancel: bool) -> Result<()> {
     state.stop_job(cancel).map_err(fault)
 }
@@ -165,6 +171,48 @@ async fn open_result(state: StateRef<'_>, id: String) -> Result<()> {
             .arg(path)
             .spawn()?;
         Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn apple_devices_available(state: StateRef<'_>) -> Result<bool> {
+    let engine = state.inner().clone();
+    background(move || {
+        #[cfg(windows)]
+        {
+            if !matches!(engine.status()?.state.as_str(), "waiting" | "access") {
+                return Ok(false);
+            }
+            return Ok(!luciveho_platform_windows::apple_devices_installed().unwrap_or(false));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = engine;
+            Ok(false)
+        }
+    })
+    .await
+}
+
+#[tauri::command]
+async fn install_apple_devices(state: StateRef<'_>) -> Result<()> {
+    let engine = state.inner().clone();
+    background(move || {
+        #[cfg(windows)]
+        {
+            if !matches!(engine.status()?.state.as_str(), "waiting" | "access") {
+                return Err("Устройство уже доступно или проверка ещё идёт".into());
+            }
+            luciveho_platform_windows::install_apple_devices()?;
+            engine.connect(None);
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = engine;
+            Err("Apple Devices доступно на Windows".into())
+        }
     })
     .await
 }
@@ -248,9 +296,12 @@ fn main() {
             start,
             resume,
             stop_job,
+            discard,
             history,
             clear_history,
-            open_result
+            open_result,
+            apple_devices_available,
+            install_apple_devices
         ])
         .run(tauri::generate_context!())
         .expect("Luciveho window");

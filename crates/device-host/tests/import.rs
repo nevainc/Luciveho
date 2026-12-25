@@ -77,7 +77,7 @@ fn job(
 }
 
 fn run(store: &Mutex<Store>, job: &luciveho_store::Job, host: &mut dyn Stream) {
-    import::execute(store, job, host, &AtomicU8::new(RUN), |_| Ok(()), || {}).unwrap();
+    import::execute(store, job, host, &AtomicU8::new(RUN), |_| Ok(()), |_| {}).unwrap();
 }
 
 #[test]
@@ -88,7 +88,7 @@ fn actual_import_collision_repeat_external_edit_and_reopen_sqlite() {
     fs::write(root.join("IMG_0001.JPG"), b"user original").unwrap();
     let db = temp.path().join("log.sqlite");
     let store = Mutex::new(Store::open(&db).unwrap());
-    let (mut host, resources) = start("short");
+    let (mut host, resources) = start("");
     let (first, rows) = job(&root, &resources, true);
     store.lock().unwrap().add_job(&first, &rows).unwrap();
     run(&store, &first, &mut host);
@@ -196,7 +196,7 @@ fn crash_worker() {
             }
             Ok(())
         },
-        || {},
+        |_| {},
     )
     .unwrap();
     panic!("checkpoint was not reached");
@@ -258,7 +258,7 @@ fn simulated_full_disk_pauses_and_retries_only_pending_files() {
             }
             Ok(())
         },
-        || {},
+        |_| {},
     )
     .unwrap();
     let report = store.lock().unwrap().status(&job.id).unwrap();
@@ -297,4 +297,59 @@ fn counts_over_four_gibibytes_with_one_reusable_buffer() {
     .unwrap();
     assert_eq!(count, length);
     assert_eq!(max, BLOCK);
+}
+
+#[test]
+fn pause_finishes_started_file_and_cancel_preserves_unknown_part() {
+    struct Pausing<'a> {
+        host: &'a mut DeviceHost,
+        control: &'a AtomicU8,
+    }
+    impl Stream for Pausing<'_> {
+        fn begin(&mut self, id: &str) -> Result<()> {
+            self.host.begin(id)
+        }
+        fn next(&mut self, data: &mut Vec<u8>) -> Result<bool> {
+            let more = self.host.next(data)?;
+            if more {
+                self.control
+                    .store(import::PAUSE, std::sync::atomic::Ordering::Release);
+            }
+            Ok(more)
+        }
+        fn cancel(&mut self) {
+            self.host.cancel();
+        }
+    }
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("photos");
+    fs::create_dir(&root).unwrap();
+    let store = Mutex::new(Store::open(&temp.path().join("log.sqlite")).unwrap());
+    let (mut host, resources) = start("");
+    let (job, rows) = job(&root, &resources, false);
+    store.lock().unwrap().add_job(&job, &rows).unwrap();
+    let control = AtomicU8::new(RUN);
+    import::execute(
+        &store,
+        &job,
+        &mut Pausing {
+            host: &mut host,
+            control: &control,
+        },
+        &control,
+        |_| Ok(()),
+        |_| {},
+    )
+    .unwrap();
+    let status = store.lock().unwrap().status(&job.id).unwrap();
+    assert_eq!((status.state.as_str(), status.copied), ("paused", 1));
+    let path = Path::new(&job.folder).join(".luciveho-89e698a7-0108-4ed1-a109-d6bc358896ac.part");
+    fs::write(&path, b"user's file").unwrap();
+    let mut row = store.lock().unwrap().files(&job.id).unwrap().remove(1);
+    row.temp = Some(path.to_str().unwrap().into());
+    row.temp_owner = Some("different file".into());
+    store.lock().unwrap().put_file(&job.id, &row).unwrap();
+    import::discard(&store, &job).unwrap();
+    assert_eq!(fs::read(path).unwrap(), b"user's file");
+    assert_eq!(store.lock().unwrap().status(&job.id).unwrap().copied, 1);
 }

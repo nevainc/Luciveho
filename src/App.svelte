@@ -2,7 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { api, reference, subscribe } from './lib/transport';
   import { refraction, useRefraction } from './lib/glass';
-  import { clamp, lineAt, makeLayout, positionLine } from './lib/layout';
+  import { clamp, columns, lineAt, makeLayout, positionLine } from './lib/layout';
   import { monthLabel, quantity, size } from './lib/format';
   import type { Filter, JobStatus, Kind, PlanInfo, Select, SelectionSummary, Status, Tile, View } from './lib/protocol';
   import TitleBar from './components/TitleBar.svelte';
@@ -12,7 +12,7 @@
   import SelectionDock from './components/SelectionDock.svelte';
   import PhotoViewer from './components/PhotoViewer.svelte';
 
-  const empty: SelectionSummary = { revision: 0, count: 0, files: 0, bytes: '0', hidden: 0, unknown: 0, samples: [] };
+  const empty: SelectionSummary = { revision: 0, tracksNew: false, count: 0, files: 0, bytes: '0', hidden: 0, unknown: 0, samples: [] };
   let status = $state<Status>({ sessionId:'', sequence:0, state:'waiting', device:null, destination:null, job:null });
   let filter = $state<Filter>({ kind:null, newOnly:false });
   let view = $state<View>();
@@ -30,7 +30,9 @@
   let current = $state<Tile | null>(null);
   let film = $state<Tile[]>([]);
   let submenu = $state<'calendar'|'filter'|null>(null);
-  let modal = $state<'history'|'plan'|'devices'|null>(null);
+  let modal = $state<'history'|'plan'|'devices'|'apple'|'discard'|null>(null);
+  let offerApple = $state(false);
+  let accessChecks = 0;
   let jobs = $state<JobStatus[]>([]);
   let deviceChoices = $state<string[]>([]);
   let plan = $state<PlanInfo>();
@@ -40,8 +42,12 @@
   let notice = $state('');
   let dismissedJob = $state<string | null>(null);
   let actionPending = $state(false);
+  let waitingForScan = $state(false);
   let rectangle = $state<{x:number;y:number;w:number;h:number} | null>(null);
-  let boxOrigin: { x:number; y:number; scroll:number; toggle:boolean; ids:Set<string>; pointer:number } | null = null;
+  let boxOrigin: { x:number; y:number; scroll:number; toggle:boolean; pointer:number; view:View } | null = null;
+  let deferView = false;
+  let stopSignal = $state<'pause'|'cancel'|null>(null);
+  let discarded = $state<JobStatus>();
   let boxPoint: { x:number; y:number } | null = null;
   let boxFrame = 0;
   let queryVersion = 0;
@@ -91,6 +97,7 @@
   function scrolled() { if (gallery) scroll = gallery.scrollTop; }
 
   async function readView(preserve = true) {
+    if (boxOrigin) { deferView = true; return; }
     const id = ++queryVersion;
     const row = lines.slice(Math.max(0,lineAt(lines,scroll))).find((row) => row.count > 0);
     const anchor = preserve && row ? page.get(row.start)?.asset.id : null;
@@ -123,8 +130,23 @@
           pageKey = '';
           focusId = null;
         }
+        if (next.state !== status.state && ['waiting','access'].includes(next.state)) {
+          accessChecks++;
+          if (accessChecks >= 2 && !offerApple) {
+            void api.appleDevicesAvailable().then((available) => { offerApple = available; }).catch(() => {});
+          }
+        }
         status = next;
+        if (next.job?.state !== 'running') stopSignal = null;
         await readView();
+        if (waitingForScan && next.state === 'ready') {
+          waitingForScan = false;
+          notice = '';
+          void prepare();
+        } else if (waitingForScan && next.state === 'partial') {
+          waitingForScan = false;
+          notice = 'Обход прерван. Можно повторить подключение или скопировать найденные кадры.';
+        }
       } while (refreshAgain);
     } catch (error) { showError(error); }
     finally { runningUpdate = false; }
@@ -189,6 +211,7 @@
   function click(id: string, event: MouseEvent) {
     focusId = id;
     const multi = event.ctrlKey || event.metaKey;
+    if (event.detail > 1 && !event.shiftKey && !multi) return;
     void select(event.shiftKey ? {type:'range',id,add:multi} : multi ? {type:'toggle',id} : {type:'one',id});
   }
 
@@ -280,8 +303,8 @@
   }
 
   function beginBox(event: PointerEvent) {
-    if (event.button !== 0 || (event.target as Element).closest('button')) return;
-    boxOrigin = {x:event.clientX,y:event.clientY,scroll,toggle:event.ctrlKey || event.metaKey,ids:new Set(),pointer:event.pointerId};
+    if (!view || event.button !== 0 || (event.target as Element).closest('button')) return;
+    boxOrigin = {x:event.clientX,y:event.clientY,scroll,toggle:event.ctrlKey || event.metaKey,pointer:event.pointerId,view};
   }
 
   function frameBox() {
@@ -296,12 +319,6 @@
     const lowY = Math.max(rect.top, Math.min(y,point.y));
     const highY = Math.min(rect.bottom, Math.max(y,point.y));
     rectangle = {x:lowX,y:lowY,w:highX-lowX,h:Math.max(0,highY-lowY)};
-    for (const tile of gallery.querySelectorAll<HTMLButtonElement>('[data-asset]')) {
-      const tileRect = tile.getBoundingClientRect();
-      if (tileRect.right >= lowX && tileRect.left <= highX && tileRect.bottom >= lowY && tileRect.top <= highY) {
-        boxOrigin.ids.add(tile.dataset.asset!);
-      }
-    }
     boxFrame = requestAnimationFrame(frameBox);
   }
 
@@ -312,11 +329,54 @@
     boxPoint = {x:event.clientX,y:event.clientY};
   }
 
-  function endBox(event: PointerEvent) {
+  async function endBox(event: PointerEvent) {
     if (!boxOrigin || boxOrigin.pointer !== event.pointerId) return;
-    if (boxPoint && event.type === 'pointerup') void select({type:'box',ids:[...boxOrigin.ids],toggle:boxOrigin.toggle});
+    const origin = boxOrigin;
+    const point = boxPoint;
     cancelAnimationFrame(boxFrame);
-    boxOrigin = null; boxPoint = null; rectangle = null;
+    boxPoint = null; rectangle = null;
+    try {
+      if (!point || event.type !== 'pointerup') return;
+      const rect = ledger.getBoundingClientRect();
+      const highY = point.y - rect.top;
+      const lowY = origin.y - rect.top + origin.scroll - gallery.scrollTop;
+      const intersecting = lines.slice(Math.max(0,lineAt(lines,Math.min(lowY,highY))),
+        lineAt(lines,Math.max(lowY,highY)) + 1).filter((line) => line.count > 0);
+      if (!intersecting.length) return;
+      const lowX = Math.min(origin.x,point.x);
+      const highX = Math.max(origin.x,point.x);
+      const ids: string[] = [];
+      const start = intersecting[0].start;
+      const final = intersecting.at(-1)!;
+      const end = final.start + final.count;
+      const loaded = new Map<number,Tile>();
+      for (let cursor = start; cursor < end; cursor += 300) {
+        const tiles = await api.page(origin.view,cursor,Math.min(300,end-cursor));
+        tiles.forEach((tile,index) => loaded.set(cursor+index,tile));
+      }
+      for (const line of intersecting) {
+        const cells = Array.from({length:line.count},(_,i) => loaded.get(line.start+i));
+        const weights = columns(line,layout.rowSize,cells.map((tile) => tile?.asset.aspect)).split(' ').map(parseFloat);
+        const unit = (width - layout.gap * (weights.length - 1)) / weights.reduce((sum,n) => sum + n,0);
+        let x = rect.left;
+        for (const [index,tile] of cells.entries()) {
+          const right = x + unit * weights[index];
+          if (tile && x <= highX && right >= lowX) ids.push(tile.asset.id);
+          x = right + layout.gap;
+        }
+      }
+      await select({type:'box',ids,toggle:origin.toggle});
+    } catch (error) { showError(error); }
+    finally {
+      boxOrigin = null;
+      if (deferView) { deferView = false; void readView().catch(showError); }
+    }
+  }
+
+  async function stop(cancel: boolean) {
+    stopSignal = cancel ? 'cancel' : 'pause';
+    try { await api.stop(cancel); }
+    catch (error) { stopSignal = null; showError(error); }
   }
 
   function changeZoom(value: number) {
@@ -352,6 +412,11 @@
     actionPending = true;
     try {
       await selectionQueue;
+      if (status.state === 'scanning' && selection.tracksNew && !partial) {
+        waitingForScan = true;
+        notice = 'После обхода можно будет подтвердить весь найденный состав.';
+        return;
+      }
       const folder = status.destination ?? await choose();
       if (!folder) return;
       plan = await api.plan(folder.token,selection.revision,byMonth,partial);
@@ -393,7 +458,7 @@
   const messages: Record<string,string> = {
     waiting:'Подключите iPhone кабелем передачи данных', discovering:'Ищем подключённый iPhone…',
     opening:'Проверяем доступ к снимкам…', ready:'Нет доступных кадров', scanning:'Читаем медиатеку…',
-    partial:'Медиатека прочитана частично', choose:'Выберите устройство', access:'Разблокируйте iPhone и проверьте запрос «Доверять»',
+    partial:'Медиатека прочитана частично', choose:'Выберите устройство', busy:'Закройте другой импорт и повторите подключение', access:'Разблокируйте iPhone и проверьте запрос «Доверять»',
   };
   const jobNames: Record<string,string> = {
     running:'Копирование', queued:'Подготовка', paused:'Копирование приостановлено',
@@ -426,7 +491,8 @@
     </div>
     {#if !view?.count}
       <div class="empty"><strong>{messages[status.state] ?? 'Медиатека недоступна'}</strong>
-        {#if ['waiting','access','choose','partial'].includes(status.state)}<button onclick={reconnect}>Повторить подключение</button>{/if}
+        {#if ['waiting','access','busy','choose','partial'].includes(status.state)}<button onclick={reconnect}>Повторить подключение</button>{/if}
+        {#if offerApple && ['waiting','access'].includes(status.state)}<button onclick={() => modal = 'apple'}>Установить Apple Devices</button>{/if}
       </div>
     {/if}
   </main>
@@ -468,7 +534,7 @@
 {#if status.job && !current && (activeScopes || dismissedJob !== status.job.id)}
   {const job = $derived(status.job)}
   <aside class="job-panel dialog-card" aria-label="Задание копирования" aria-live="polite">
-    <strong>{jobNames[job.state] ?? job.state}</strong>
+    <strong>{stopSignal === 'pause' ? 'Пауза после текущего файла' : stopSignal === 'cancel' ? 'Останавливаем копирование…' : jobNames[job.state] ?? job.state}</strong>
     <p>{job.completeItems} из {job.items} объектов · {job.copied + job.existing} из {job.files} файлов · {size(job.bytes)}</p>
     <p>Скопировано {job.copied} · Уже есть {job.existing} · Ошибок {job.failed}</p>
     {#if job.unknown}<p>Размер на iPhone неизвестен: {job.unknown}</p>{/if}
@@ -476,10 +542,13 @@
     {#each job.errors as error}<p>{error}</p>{/each}
     <div class="job-actions">
       {#if activeScopes}
-        <button onclick={() => api.stop(false).catch(showError)}>Пауза</button>
-        <button onclick={() => api.stop(true).catch(showError)}>Отменить</button>
+        <button disabled={!!stopSignal} onclick={() => stop(false)}>Пауза</button>
+        <button disabled={stopSignal === 'cancel'} onclick={() => stop(true)}>Отменить</button>
       {:else}
-        {#if job.copied + job.existing < job.files}<button onclick={() => resume(job.id)}>{job.state === 'finished' ? 'Повторить неудачные' : 'Возобновить'}</button>{/if}
+        {#if job.copied + job.existing < job.files && job.state !== 'cancelled'}
+          <button onclick={() => resume(job.id)}>{job.state === 'finished' ? 'Повторить неудачные' : 'Возобновить'}</button>
+          <button onclick={() => { discarded = job; modal = 'discard'; }}>Отменить остаток</button>
+        {/if}
         <button onclick={() => api.openResult(job.id).catch(showError)}>Открыть папку</button>
         <button onclick={() => dismissedJob = job.id}>Закрыть итог</button>
       {/if}
@@ -488,7 +557,7 @@
 {/if}
 
 {#if notice}
-  <aside class="notice dialog-card" role="alert"><p>{notice}</p><button onclick={() => notice = ''}>Закрыть</button></aside>
+  <aside class="notice dialog-card" role="alert"><p>{notice}</p><button onclick={() => { notice = ''; waitingForScan = false; }}>Закрыть</button></aside>
 {/if}
 
 <dialog class="dialog-card" bind:this={dialog} oncancel={() => modal = null} aria-label="Luciveho">
@@ -506,12 +575,33 @@
         <span class="full-path">{job.path}</span>
         <div class="job-actions">
           <button onclick={() => api.openResult(job.id).catch(showError)}>Открыть папку</button>
-          {#if job.copied + job.existing < job.files && !activeScopes}<button onclick={() => resume(job.id)}>Возобновить</button>{/if}
+          {#if job.copied + job.existing < job.files && !activeScopes && job.state !== 'cancelled'}
+            <button onclick={() => resume(job.id)}>Возобновить</button>
+            <button onclick={() => { discarded = job; modal = 'discard'; }}>Отменить остаток</button>
+          {/if}
         </div>
       </div>
     {:else}<p>Сохранённых заданий пока нет.</p>{/each}
     <div class="job-actions"><button onclick={() => modal = null}>Закрыть</button>
       {#if jobs.length}<button onclick={async () => {await api.clearHistory(); jobs = await api.history();}}>Очистить завершённую историю</button>{/if}
+    </div>
+  {:else if modal === 'discard' && discarded}
+    <h2>Отменить оставшееся копирование?</h2>
+    <p>{discarded.files - discarded.copied - discarded.existing} файлов осталось в очереди. Готовые копии останутся в выбранной папке.</p>
+    <div class="job-actions">
+      <button onclick={() => modal = null}>Назад</button>
+      <button class="primary" onclick={async () => {
+        if (!discarded) return;
+        try { await api.discard(discarded.id); modal = null; await refresh(); }
+        catch (error) { modal = null; showError(error); }
+      }}>Отменить остаток</button>
+    </div>
+  {:else if modal === 'apple'}
+    <h2>Установить Apple Devices?</h2>
+    <p>Откроется штатная установка из Microsoft Store. Если понадобится подтверждение, его покажет Windows.</p>
+    <div class="job-actions">
+      <button onclick={() => modal = null}>Назад</button>
+      <button class="primary" onclick={() => { modal = null; void api.installAppleDevices().catch(showError); }}>Установить</button>
     </div>
   {:else if modal === 'devices'}
     <h2>Устройства</h2>

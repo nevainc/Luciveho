@@ -164,6 +164,13 @@ pub fn volume(path: &Path) -> io::Result<Volume> {
     })
 }
 
+#[cfg(unix)]
+pub fn file_identity(file: &File) -> io::Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
+}
+
 #[cfg(target_os = "macos")]
 pub fn publish(temp: &Path, target: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -184,7 +191,7 @@ pub fn publish(temp: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-pub use luciveho_platform_windows::{publish, volume};
+pub use luciveho_platform_windows::{file_identity, publish, volume};
 
 #[cfg(test)]
 mod tests {

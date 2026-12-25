@@ -41,7 +41,7 @@ function summary(): SelectionSummary {
     else if (samples.length < 3) samples.push(asset.id);
   }
   if (prism && revision === 0 && !mass) samples.splice(0, 3, 'p0', 'p10', 'p1');
-  return { revision, count: selected.size, hidden, samples, files, bytes: String(bytes), unknown };
+  return { revision, tracksNew: false, count: selected.size, hidden, samples, files, bytes: String(bytes), unknown };
 }
 
 export async function call(command: string, args: Record<string, unknown>): Promise<unknown> {
@@ -83,7 +83,7 @@ export async function call(command: string, args: Record<string, unknown>): Prom
       const toggle = (id: string) => selected.has(id) ? selected.delete(id) : selected.add(id);
       switch (action.type) {
         case 'one':
-          if (anchor !== action.id || !previous) previous = selected.has(action.id) ? new Set(selected) : null;
+          previous = selected.has(action.id) ? new Set(selected) : null;
           selected = new Set([action.id]); anchor = action.id; break;
         case 'restore': if (previous) { selected = previous; previous = null; } break;
         case 'toggle': toggle(action.id); anchor = action.id; break;

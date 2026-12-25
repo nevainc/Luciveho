@@ -1,6 +1,6 @@
 use luciveho_protocol::{Device, Kind, MAX_BINARY, Resource};
 use luciveho_source::{Batch, Result, Source, SourceError};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use windows::{
     Win32::{
         Devices::PortableDevices::*,
@@ -86,6 +86,7 @@ struct Opened {
     transfer: IPortableDeviceResources,
     parents: VecDeque<String>,
     seen: HashSet<String>,
+    objects: HashMap<String, String>,
     enumerator: Option<IEnumPortableDeviceObjectIDs>,
     pending: VecDeque<String>,
     cursor: u32,
@@ -161,14 +162,15 @@ impl Opened {
     }
 
     fn stream(&self, id: &str, key: &PROPERTYKEY) -> Result<Reader> {
-        if !self.seen.contains(id) {
-            return Err(SourceError::new("notFound", "Объект не обнаружен"));
-        }
+        let object = self
+            .objects
+            .get(id)
+            .ok_or_else(|| SourceError::new("notFound", "Объект не обнаружен"))?;
         let mut preferred = 0;
         let mut stream = None;
         unsafe {
             self.transfer.GetStream(
-                &HSTRING::from(id),
+                &HSTRING::from(object),
                 key,
                 STGM_READ.0,
                 &mut preferred,
@@ -429,6 +431,7 @@ impl Source for Wpd {
             keys,
             parents: VecDeque::from(["DEVICE".into()]),
             seen: HashSet::from(["DEVICE".into()]),
+            objects: HashMap::new(),
             enumerator: None,
             pending: VecDeque::new(),
             cursor: 0,
@@ -453,11 +456,14 @@ impl Source for Wpd {
             };
             match opened.values(&id) {
                 Ok(values) => {
-                    let (container, resource) = parse(id.clone(), &values);
+                    let key = format!("wpd-{}", opened.objects.len());
+                    let (container, resource) = parse(key.clone(), &values);
                     if container {
                         opened.parents.push_back(id);
+                    } else if let Some(resource) = resource {
+                        opened.objects.insert(key, id);
+                        resources.push(resource);
                     }
-                    resources.extend(resource);
                 }
                 Err(failure) if failure.code == "disconnected" => return Err(failure),
                 Err(_) => {
@@ -480,9 +486,11 @@ impl Source for Wpd {
     fn metadata(&mut self, ids: &[String]) -> Result<Vec<Resource>> {
         let opened = self.opened.as_ref().ok_or_else(closed)?;
         let mut records = vec![];
-        for id in ids.iter().take(512).filter(|id| opened.seen.contains(*id)) {
-            if let Ok(values) = opened.values(id) {
-                records.extend(parse(id.clone(), &values).1);
+        for id in ids.iter().take(512) {
+            if let Some(object) = opened.objects.get(id) {
+                if let Ok(values) = opened.values(object) {
+                    records.extend(parse(id.clone(), &values).1);
+                }
             }
         }
         Ok(records)

@@ -66,7 +66,23 @@ fn handle(src: &mut dyn Source, request: Request, binary: &mut Vec<u8>) -> Resul
     })
 }
 
+#[cfg(unix)]
+fn watch_parent() {
+    // Pipe closure cannot wake a helper blocked in a native read.
+    let parent = unsafe { libc::getppid() };
+    std::thread::spawn(move || {
+        loop {
+            if unsafe { libc::getppid() } != parent || parent == 1 {
+                std::process::exit(0);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    });
+}
+
 fn main() -> io::Result<()> {
+    #[cfg(unix)]
+    watch_parent();
     let mut source = source();
     let mut input = BufReader::new(io::stdin().lock());
     let mut output = BufWriter::new(io::stdout().lock());
