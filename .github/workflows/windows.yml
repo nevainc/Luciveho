@@ -42,7 +42,17 @@ jobs:
           foreach ($binary in @('luciveho.exe', 'luciveho-device.exe')) {
             $installed = Join-Path $install $binary
             $expected = Join-Path $release $binary
-            if ((Get-FileHash $installed).Hash -ne (Get-FileHash $expected).Hash) {
+            $releaseBytes = [IO.File]::ReadAllBytes($expected)
+            if ($binary -eq 'luciveho.exe') {
+              # Tauri patches this marker for NSIS and then restores the original on disk.
+              $marker = '__TAURI_BUNDLE_TYPE_VAR_UNK'
+              $offset = [Text.Encoding]::ASCII.GetString($releaseBytes).IndexOf($marker, [StringComparison]::Ordinal)
+              if ($offset -lt 0) { throw 'Tauri bundle marker not found in the release build' }
+              $nsisMarker = [Text.Encoding]::ASCII.GetBytes('__TAURI_BUNDLE_TYPE_VAR_NSS')
+              [Array]::Copy($nsisMarker, 0, $releaseBytes, $offset, $nsisMarker.Length)
+            }
+            $expectedHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($releaseBytes))
+            if ((Get-FileHash $installed).Hash -ne $expectedHash) {
               throw "$binary differs from the release build"
             }
 
