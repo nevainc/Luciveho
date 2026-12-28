@@ -65,6 +65,7 @@ pub fn create() -> Result<Box<dyn Source>> {
         .map_err(|e| error("PortableDeviceManager", e))?;
     Ok(Box::new(Wpd {
         manager,
+        devices: Vec::new(),
         opened: None,
         reader: None,
         _apartment: apartment,
@@ -73,6 +74,7 @@ pub fn create() -> Result<Box<dyn Source>> {
 
 struct Wpd {
     manager: IPortableDeviceManager,
+    devices: Vec<Device>,
     opened: Option<Opened>,
     reader: Option<Reader>,
     _apartment: Apartment,
@@ -86,11 +88,16 @@ struct Opened {
     transfer: IPortableDeviceResources,
     parents: VecDeque<String>,
     seen: HashSet<String>,
-    objects: HashMap<String, String>,
+    objects: HashMap<String, Object>,
     enumerator: Option<IEnumPortableDeviceObjectIDs>,
     pending: VecDeque<String>,
     cursor: u32,
     partial: bool,
+}
+
+struct Object {
+    id: String,
+    length: Option<u64>,
 }
 
 impl Drop for Opened {
@@ -170,7 +177,7 @@ impl Opened {
         let mut stream = None;
         unsafe {
             self.transfer.GetStream(
-                &HSTRING::from(object),
+                &HSTRING::from(&object.id),
                 key,
                 STGM_READ.0,
                 &mut preferred,
@@ -183,6 +190,10 @@ impl Opened {
             stream,
             end: false,
             block: (preferred as usize).clamp(16 * 1024, 256 * 1024),
+            length: (*key == WPD_RESOURCE_DEFAULT)
+                .then_some(object.length)
+                .flatten(),
+            transferred: 0,
         })
     }
 }
@@ -191,10 +202,29 @@ struct Reader {
     stream: IStream,
     end: bool,
     block: usize,
+    length: Option<u64>,
+    transferred: u64,
 }
 
 impl Reader {
     fn next(&mut self, bytes: &mut [u8]) -> Result<usize> {
+        let count = self.read(bytes)?;
+        self.transferred += count as u64;
+        if count == 0 && !self.end {
+            // Apple WPD may use S_OK with zero bytes at EOF. Accept this only
+            // after receiving the full length reported for the original.
+            self.end = confirmed_length(self.length, self.transferred);
+            if !self.end {
+                return Err(SourceError::new(
+                    "wpd",
+                    "Поток остановился без признака конца",
+                ));
+            }
+        }
+        Ok(count)
+    }
+
+    fn read(&mut self, bytes: &mut [u8]) -> Result<usize> {
         if self.end {
             return Ok(0);
         }
@@ -211,14 +241,18 @@ impl Reader {
             ));
         }
         self.end = status == S_FALSE;
-        if count as usize > limit || (count == 0 && !self.end) {
+        if count as usize > limit {
             return Err(SourceError::new(
                 "wpd",
-                "Поток остановился без признака конца",
+                "Поток вернул недопустимое число байтов",
             ));
         }
         Ok(count as usize)
     }
+}
+
+fn confirmed_length(expected: Option<u64>, transferred: u64) -> bool {
+    transferred != 0 && expected == Some(transferred)
 }
 
 fn string(values: &IPortableDeviceValues, key: &PROPERTYKEY) -> Option<String> {
@@ -326,6 +360,7 @@ impl Source for Wpd {
                 .map_err(|e| error("GetDevices", e))?;
         }
         if count == 0 {
+            self.devices.clear();
             return Ok(vec![]);
         }
         if count > 4096 {
@@ -374,15 +409,20 @@ impl Source for Wpd {
             .unwrap_or_else(|_| "Устройство Apple".into());
             devices.push(Device { id, name });
         }
+        self.devices.clone_from(&devices);
         Ok(devices)
     }
 
     fn open_read_only(&mut self, id: &str) -> Result<Device> {
         self.close();
+        if !self.devices.iter().any(|device| device.id == id) {
+            self.discover()?;
+        }
         let device = self
-            .discover()?
-            .into_iter()
+            .devices
+            .iter()
             .find(|device| device.id == id)
+            .cloned()
             .ok_or_else(|| SourceError::new("disconnected", "Устройство недоступно"))?;
         let opened: IPortableDevice =
             unsafe { CoCreateInstance(&PortableDeviceFTM, None, CLSCTX_INPROC_SERVER) }
@@ -461,7 +501,13 @@ impl Source for Wpd {
                     if container {
                         opened.parents.push_back(id);
                     } else if let Some(resource) = resource {
-                        opened.objects.insert(key, id);
+                        opened.objects.insert(
+                            key,
+                            Object {
+                                id,
+                                length: resource.bytes,
+                            },
+                        );
                         resources.push(resource);
                     }
                 }
@@ -488,7 +534,7 @@ impl Source for Wpd {
         let mut records = vec![];
         for id in ids.iter().take(512) {
             if let Some(object) = opened.objects.get(id) {
-                if let Ok(values) = opened.values(object) {
+                if let Ok(values) = opened.values(&object.id) {
                     records.extend(parse(id.clone(), &values).1);
                 }
             }
@@ -505,7 +551,9 @@ impl Source for Wpd {
         let mut bytes = vec![];
         let mut buffer = vec![0; stream.block];
         loop {
-            let count = stream.next(&mut buffer)?;
+            // Some WPD drivers return S_OK with zero bytes at the end of a thumbnail.
+            // The caller validates the image before displaying it.
+            let count = stream.read(&mut buffer)?;
             if count == 0 {
                 return Ok(bytes);
             }
@@ -555,4 +603,19 @@ fn from_wide(buffer: &[u16]) -> String {
 
 fn closed() -> SourceError {
     SourceError::new("disconnected", "Сессия WPD закрыта")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confirmed_length;
+
+    #[test]
+    fn only_a_complete_known_length_confirms_eof_without_s_false() {
+        let length = 5 * 1024 * 1024 * 1024;
+        assert!(confirmed_length(Some(length), length));
+        assert!(!confirmed_length(Some(length), length - 1));
+        assert!(!confirmed_length(Some(length), length + 1));
+        assert!(!confirmed_length(None, length));
+        assert!(!confirmed_length(Some(0), 0));
+    }
 }
