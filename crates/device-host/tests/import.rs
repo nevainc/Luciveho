@@ -283,6 +283,79 @@ impl Stream for Generated {
 }
 
 #[test]
+fn retries_after_ten_disconnect_offsets_without_publishing_incomplete_files() {
+    struct Disconnecting(Generated);
+    impl Stream for Disconnecting {
+        fn begin(&mut self, id: &str) -> Result<()> {
+            self.0.begin(id)
+        }
+
+        fn next(&mut self, out: &mut Vec<u8>) -> Result<bool> {
+            if self.0.next(out)? {
+                Ok(true)
+            } else {
+                Err(luciveho_source::SourceError::new("disconnected", "test").into())
+            }
+        }
+
+        fn cancel(&mut self) {
+            self.0.cancel();
+        }
+    }
+
+    let (_, resources) = start("");
+    let length = 9 * BLOCK + 17;
+    let expected = vec![0; length];
+    let hash = format!("{:x}", Sha256::digest(&expected));
+    let mut resource = resources.into_iter().find(|row| row.id == "p1").unwrap();
+    resource.name = "control.jpg".into();
+    resource.bytes = Some(length as u64);
+    for offset in (0..10).map(|index| (index * BLOCK) as u64) {
+        let directory = tempdir().unwrap();
+        let destination = directory.path().join("copies");
+        fs::create_dir(&destination).unwrap();
+        let existing = destination.join(&resource.name);
+        fs::write(&existing, b"existing photo").unwrap();
+        let database = directory.path().join("journal.sqlite");
+        let store = Mutex::new(Store::open(&database).unwrap());
+        let (job, rows) = import::new_job(
+            "fake-prism".into(),
+            &destination,
+            false,
+            vec![(resource.id.clone(), vec![resource.clone()])],
+        )
+        .unwrap();
+        store.lock().unwrap().add_job(&job, &rows).unwrap();
+        run(&store, &job, &mut Disconnecting(Generated(offset)));
+        let interrupted = store.lock().unwrap().status(&job.id).unwrap();
+        assert_eq!(
+            (interrupted.state.as_str(), interrupted.copied),
+            ("interrupted", 0)
+        );
+        assert_eq!(fs::read(&existing).unwrap(), b"existing photo");
+        assert!(!destination.join("control (2).jpg").exists());
+        for entry in fs::read_dir(&destination).unwrap() {
+            let path = entry.unwrap().path();
+            assert!(path == existing || path.extension().is_some_and(|ext| ext == "part"));
+        }
+        drop(store);
+
+        let store = Mutex::new(Store::open(&database).unwrap());
+        import::recover(&store, &job).unwrap();
+        run(&store, &job, &mut Generated(length as u64));
+        let committed = store.lock().unwrap().files(&job.id).unwrap().remove(0);
+        assert_eq!(committed.state, "committed");
+        assert_eq!(committed.hash.as_deref(), Some(hash.as_str()));
+        assert_eq!(
+            fs::read(destination.join("control (2).jpg")).unwrap(),
+            expected
+        );
+        assert_eq!(fs::read(existing).unwrap(), b"existing photo");
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+    }
+}
+
+#[test]
 fn counts_over_four_gibibytes_with_one_reusable_buffer() {
     let length = 4 * (1u64 << 30) + 71;
     let mut generated = Generated(length);
