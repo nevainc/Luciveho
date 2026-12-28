@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('Test', 'Fake', 'Probe', 'Bundle')]
+    [ValidateSet('Test', 'Fake', 'Live', 'Probe', 'Bundle')]
     [string]$Action = 'Test',
     [int]$Device = -1,
     [switch]$Sample
@@ -28,6 +28,16 @@ $targetRoot = Join-Path $root "target/$target"
 $binaries = Join-Path $root 'src-tauri/binaries'
 $sidecar = Join-Path $binaries "luciveho-device-$target.exe"
 
+function Copy-Setup([string]$Name) {
+    $directory = Join-Path $targetRoot 'release/bundle/nsis'
+    $version = (Get-Content (Join-Path $root 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
+    $setups = @(Get-ChildItem $directory -Filter "Luciveho_${version}_*-setup.exe")
+    if ($setups.Count -ne 1) { throw "Expected one NSIS setup for Luciveho $version." }
+    $output = Join-Path $directory $Name
+    Copy-Item $setups[0].FullName $output -Force
+    Get-Item $output
+}
+
 Push-Location $root
 try {
     switch ($Action) {
@@ -51,6 +61,12 @@ try {
                 Remove-Item Env:LUCIVEHO_FIXTURES -ErrorAction SilentlyContinue
             }
         }
+        'Live' {
+            New-Item -ItemType Directory -Force $binaries | Out-Null
+            Run-Checked 'cargo' @('build', '--locked', '--target', $target, '-p', 'luciveho-device', '--no-default-features')
+            Copy-Item (Join-Path $targetRoot 'debug/luciveho-device.exe') $sidecar -Force
+            Run-Checked 'npm.cmd' @('run', 'tauri', '--', 'dev', '--target', $target, '--features', 'test-source', '--', '--locked')
+        }
         'Probe' {
             $probe = @('run', '--locked', '--target', $target, '-p', 'luciveho-probe', '--', '--reconnect')
             if ($Device -ge 0) { $probe += @('--device', "$Device") }
@@ -63,12 +79,10 @@ try {
             Run-Checked 'cargo' @('build', '--locked', '--release', '--target', $target, '-p', 'luciveho-device', '--no-default-features')
             Copy-Item (Join-Path $targetRoot 'release/luciveho-device.exe') $sidecar -Force
             Run-Checked 'npm.cmd' @('run', 'tauri', '--', 'build', '--target', $target, '--bundles', 'nsis', '--', '--locked')
-            $setup = @(Get-ChildItem (Join-Path $targetRoot 'release/bundle/nsis') -Filter '*-setup.exe'
-                | Where-Object Name -ne 'Luciveho-Setup.exe' | Sort-Object LastWriteTime -Descending)
-            if ($setup.Count -eq 0) { throw 'Tauri did not produce the NSIS installer.' }
-            $output = Join-Path $setup[0].DirectoryName 'Luciveho-Setup.exe'
-            Copy-Item $setup[0].FullName $output -Force
-            Get-Item $output
+            Copy-Setup 'Luciveho-Setup.exe'
+            Run-Checked 'npm.cmd' @('run', 'tauri', '--', 'bundle', '--target', $target, '--bundles', 'nsis',
+                '--config', (Join-Path $root 'src-tauri/tauri.offline.conf.json'))
+            Copy-Setup 'Luciveho-Offline-Setup.exe'
         }
     }
 } finally {
