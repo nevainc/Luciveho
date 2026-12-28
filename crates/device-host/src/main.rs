@@ -81,6 +81,13 @@ fn watch_parent() {
 }
 
 fn main() -> io::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("luciveho-device {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     #[cfg(unix)]
     watch_parent();
     let mut source = source();

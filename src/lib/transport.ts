@@ -21,7 +21,7 @@ export const api = {
   page: (view: View, start: number, count: number) => call<Tile[]>('page', { view: view.id, revision: view.revision, start, count }),
   position: (id: string) => call<number | null>('position', { id }),
   select: (view: View, action: Select) => call<SelectionSummary>('select', { action, view: view.id, revision: view.revision }),
-  viewport: (ids: string[]) => call<void>('set_viewport', { ids }),
+  viewport: (ids: string[], sessionId: string, version: number) => call<void>('set_viewport', { ids, sessionId, version }),
   preview: (id: string, large: boolean) => call<ArrayBuffer>('preview', { id, large }),
   destination: () => call<Folder | null>('pick_destination'),
   forgetDestination: () => call<void>('forget_destination'),
@@ -36,6 +36,7 @@ export const api = {
   openResult: (id: string) => call<void>('open_result', { id }),
 };
 export async function subscribe(update: () => void) {
+  if (browser) return (await browser).subscribe(update);
   if (!native) return () => {};
   const listeners = await Promise.all(['device-state','scan-batch','progress','finished'].map((topic) => listen(topic, update)));
   return () => listeners.forEach((remove) => remove());

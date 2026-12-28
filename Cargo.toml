@@ -4,7 +4,7 @@ members = ["crates/*", "src-tauri"]
 default-members = ["crates/protocol", "crates/core", "crates/device-host", "crates/local-store", "crates/probe", "crates/source", "crates/source-wpd"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 publish = false
 

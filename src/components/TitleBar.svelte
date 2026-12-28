@@ -3,7 +3,8 @@
   import { native } from '../lib/transport';
   import Icon from './Icon.svelte';
   import brand from '../assets/wordmark.svg';
-  let { device, history, reconnect }: { device: string | null; history: () => void; reconnect: () => void } = $props();
+  let { device, devicesOpen, history, showDevices }:
+    { device: string | null; devicesOpen: boolean; history: () => void; showDevices: () => void } = $props();
 
   function windowAction(action: 'minimize' | 'toggleMaximize' | 'close') {
     if (native) void getCurrentWindow()[action]();
@@ -12,7 +13,8 @@
 
 <header class="titlebar" data-tauri-drag-region>
   <img class="brand" src={brand} alt="Luciveho" data-tauri-drag-region />
-  <button class="device" onclick={reconnect} aria-label={device ? device + ' · устройства' : 'Устройства'}>
+  <button class="device" onclick={showDevices} aria-haspopup="dialog" aria-expanded={devicesOpen}
+    aria-label={device ? device + ' · устройства' : 'Устройства'}>
     <span class="phone" aria-hidden="true">{#if device}<span><Icon name="check" /></span>{/if}</span>
     {device ?? 'Подключение'} <Icon name="down" />
   </button>

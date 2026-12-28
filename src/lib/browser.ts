@@ -4,6 +4,7 @@ import type { Asset, Filter, Folder, Select, SelectionSummary, Tile, View } from
 const params = new URLSearchParams(location.search);
 const mass = params.has('mass');
 const prism = params.has('prism');
+const scanTest = params.has('scan-test');
 const entries = fixture.map((row, i) => ({
   row, asset: {
     id: 'p' + i, name: row.name + (row.duration ? '.MOV' : '.JPG'), date: row.date,
@@ -23,6 +24,7 @@ let visible = all;
 let view: View;
 let revision = 0;
 let query = 0;
+let libraryRevision = 1;
 let folder: Folder | null = prism ? { path: 'D:\\Фото\\Лето', token: 'reference' } : null;
 
 function summary(): SelectionSummary {
@@ -44,10 +46,32 @@ function summary(): SelectionSummary {
   return { revision, tracksNew: false, count: selected.size, hidden, samples, files, bytes: String(bytes), unknown };
 }
 
+export function subscribe(update: () => void) {
+  if (!scanTest) return () => {};
+  const append = () => {
+    const batch = ++libraryRevision;
+    all.unshift(...Array.from({length: 10}, (_, index) => ({
+      ...all[0], id: `inserted-${batch}-${index}`, date: `2030-01-${String(batch).padStart(2,'0')}`,
+    })));
+    update();
+  };
+  window.addEventListener('luciveho-test-batch',append);
+  return () => window.removeEventListener('luciveho-test-batch',append);
+}
+
 export async function call(command: string, args: Record<string, unknown>): Promise<unknown> {
+  const response = await respond(command,args);
+  if (scanTest) {
+    const hook = (window as Window & { lucivehoTestResponse?: (name: string) => Promise<void> }).lucivehoTestResponse;
+    await hook?.(command);
+  }
+  return response;
+}
+
+async function respond(command: string, args: Record<string, unknown>): Promise<unknown> {
   switch (command) {
     case 'status': return { sessionId: 'ref', sequence: 0, device: prism ? 'iPhone 17 Pro' : 'FakeSource · тестовый источник',
-      state: 'ready', destination: folder, job: null };
+      state: scanTest ? 'scanning' : 'ready', found:all.length, deviceError:null, destination: folder, job: null };
     case 'devices': return [];
     case 'history': return [];
     case 'query': {
@@ -60,7 +84,7 @@ export async function call(command: string, args: Record<string, unknown>): Prom
         if (last && last.date === date) last.count++;
         else days.push({date, start:index, count:1});
       });
-      view = {id: ++query, revision: 1, count: visible.length, days, selection: summary()};
+      view = {id: ++query, revision: libraryRevision, count: visible.length, days, selection: summary()};
       return view;
     }
     case 'page': {

@@ -12,6 +12,6 @@
     <li>{#if tile}
       <MediaTile {tile} {session} focus={focusId === tile.asset.id} click={(event) => click(tile.asset.id,event)}
         open={() => open(tile.asset.id)} toggle={() => toggle(tile.asset.id)} />
-    {:else}<div class="tile" style:height="100%"></div>{/if}</li>
+    {:else}<div class="tile tile-loading" aria-hidden="true"><span class="placeholder">Загрузка кадра…</span></div>{/if}</li>
   {/each}
 </ul>

@@ -221,6 +221,8 @@ pub struct Status {
     pub sequence: u32,
     pub device: Option<String>,
     pub state: String,
+    pub found: u32,
+    pub device_error: Option<String>,
     pub destination: Option<Folder>,
     pub job: Option<JobStatus>,
 }

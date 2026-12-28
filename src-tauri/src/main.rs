@@ -1,7 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod engine;
-mod preview;
 
 use engine::{Engine, SourceConfig};
 use luciveho_protocol::{
@@ -78,8 +77,10 @@ async fn select(
 }
 
 #[tauri::command]
-fn set_viewport(state: StateRef<'_>, ids: Vec<String>) {
-    state.viewport(ids);
+fn set_viewport(state: StateRef<'_>, ids: Vec<String>, session_id: String, version: u32) {
+    if let Ok(session) = session_id.parse() {
+        state.viewport(ids, session, version);
+    }
 }
 
 #[tauri::command]
@@ -262,14 +263,12 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let config = config().map_err(|error| std::io::Error::other(error.to_string()))?;
-            let mut profile = app.path().app_local_data_dir()?;
-            if config.fixture {
-                profile = profile.join("fake");
-                #[cfg(feature = "test-source")]
-                if let Some(path) = std::env::var_os("LUCIVEHO_TEST_PROFILE") {
-                    profile = PathBuf::from(path);
-                }
-            }
+            let profile = app.path().app_local_data_dir()?;
+            #[cfg(feature = "test-source")]
+            let profile = std::env::var_os("LUCIVEHO_TEST_PROFILE").map_or_else(
+                || profile.join(if config.fixture { "fake" } else { "real-dev" }),
+                PathBuf::from,
+            );
             std::fs::create_dir_all(&profile)?;
             let store = Store::open(&profile.join("luciveho.sqlite"))
                 .map_err(|error| std::io::Error::other(error.to_string()))?;

@@ -87,6 +87,60 @@ test('100000 records stay virtual while scrolling and selecting', async ({page})
   await expect(page.locator('.tile .placeholder').first()).toContainText('Превью недоступно');
 });
 
+test('scan batches preserve the visible frame and discard delayed navigation and pages', async ({page}) => {
+  await page.addInitScript(() => {
+    let command = '';
+    let release: (() => void) | undefined;
+    Object.assign(window, {
+      holdLucivehoResponse: (name: string) => { command = name; release = undefined; },
+      lucivehoResponseHeld: () => !!release,
+      releaseLucivehoResponse: () => release?.(),
+      lucivehoTestResponse: async (name: string) => {
+        if (name !== command) return;
+        command = '';
+        await new Promise<void>((resolve) => { release = resolve; });
+      },
+    });
+  });
+  await page.goto('/?mass&scan-test');
+  const gallery = page.locator('.gallery');
+  const tile = gallery.locator('button[data-asset]');
+  const top = () => gallery.evaluate((element) => {
+    const edge = element.getBoundingClientRect().top;
+    const visible = [...element.querySelectorAll<HTMLButtonElement>('button[data-asset]')]
+      .find((button) => button.getBoundingClientRect().bottom > edge);
+    return visible ? {id:visible.dataset.asset, offset:Math.round(visible.getBoundingClientRect().top - edge)} : null;
+  });
+  const control = (message: string) => page.evaluate(message);
+  const collectBatch = () => page.evaluate(() => dispatchEvent(new Event('luciveho-test-batch')));
+  await expect(tile.first()).toBeVisible();
+  await gallery.evaluate((element) => { element.scrollTop = 3200; });
+  await expect.poll(async () => (await top())?.id).toBeTruthy();
+  const before = await top();
+  await collectBatch();
+  await expect(page.getByRole('status')).toContainText(/100\s010/);
+  await expect.poll(top).toEqual(before);
+
+  await control("holdLucivehoResponse('position')");
+  await page.getByRole('button',{name:'Увеличить миниатюры'}).click();
+  await expect.poll(() => control('lucivehoResponseHeld()')).toBe(true);
+  await gallery.evaluate((element) => { element.scrollTop = 5100; });
+  await expect.poll(async () => (await top())?.id).not.toBe(before?.id);
+  await control('releaseLucivehoResponse()');
+  await expect.poll(() => gallery.evaluate((element) => element.scrollTop)).toBe(5100);
+
+  await control("holdLucivehoResponse('page')");
+  await gallery.evaluate((element) => { element.scrollTop = 6800; });
+  await expect.poll(() => control('lucivehoResponseHeld()')).toBe(true);
+  await gallery.evaluate((element) => { element.scrollTop = 9000; });
+  await expect.poll(async () => (await top())?.id).toBeTruthy();
+  const after = await top();
+  await control('releaseLucivehoResponse()');
+  await expect.poll(top).toEqual(after);
+  await tile.filter({visible:true}).nth(3).click();
+  await expect(page.locator('.dock')).toContainText('Выбрано 1');
+});
+
 test('Prism releases viewer filters and holds heap after repeated scrolls', async ({page},testInfo) => {
   await page.setViewportSize({width:1440,height:900});
   await page.goto('/?prism');

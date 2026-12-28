@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { api, reference, subscribe } from './lib/transport';
   import { refraction, useRefraction } from './lib/glass';
   import { clamp, columns, lineAt, makeLayout, positionLine } from './lib/layout';
@@ -13,11 +13,14 @@
   import PhotoViewer from './components/PhotoViewer.svelte';
 
   const empty: SelectionSummary = { revision: 0, tracksNew: false, count: 0, files: 0, bytes: '0', hidden: 0, unknown: 0, samples: [] };
-  let status = $state<Status>({ sessionId:'', sequence:0, state:'waiting', device:null, destination:null, job:null });
+  let status = $state<Status>({ sessionId:'', sequence:0, state:'waiting', found:0, deviceError:null, device:null, destination:null, job:null });
   let filter = $state<Filter>({ kind:null, newOnly:false });
   let view = $state<View>();
   let selection = $state<SelectionSummary>(empty);
-  let page = $state.raw<Map<number,Tile>>(new Map());
+  let page = $state.raw<{ view: View; tiles: Map<number,Tile> }>();
+  let tiles = $derived(page?.view === view ? page?.tiles : undefined);
+  let pageError = $state('');
+  let pageRetry = $state(0);
   let gallery: HTMLElement;
   let ledger: HTMLDivElement;
   let dialog: HTMLDialogElement;
@@ -52,7 +55,9 @@
   let boxFrame = 0;
   let queryVersion = 0;
   let pageVersion = 0;
+  let viewportVersion = 0;
   let pageKey = '';
+  let anchorVersion = 0;
   let runningUpdate = false;
   let refreshAgain = false;
   let previewRequest = 0;
@@ -60,6 +65,7 @@
   let restoreFrame = false;
   let referenceOpened = false;
   let activeScopes = $derived(status.job?.state === 'running' || status.job?.state === 'queued');
+  let connecting = $derived(['discovering','opening','scanning'].includes(status.state));
   let layout = $derived(makeLayout(view?.days ?? [],width,windowWidth,zoom));
   let lines = $derived(layout.lines);
   let first = $derived(Math.max(0,lineAt(lines,scroll - 280)));
@@ -77,40 +83,60 @@
   function dimensions() {
     if (!gallery || !ledger) return;
     const rect = ledger.getBoundingClientRect();
-    const row = lines.find((line) => line.count > 0 && line.top + line.height > scroll);
-    const anchor = row && page.get(row.start)?.asset.id;
-    const offset = row ? scroll - row.top : 0;
+    const nextWidth = Math.max(100,rect.width);
+    const nextWindowWidth = window.innerWidth;
     height = gallery.clientHeight;
-    width = Math.max(100,rect.width);
-    windowWidth = window.innerWidth;
-    if (anchor) void restoreAnchor(anchor,offset);
+    if (width === nextWidth && windowWidth === nextWindowWidth) return;
+    const anchor = visibleAnchor();
+    width = nextWidth;
+    windowWidth = nextWindowWidth;
+    if (anchor) void restoreAnchor(anchor).catch(showError);
   }
 
-  async function restoreAnchor(id: string, offset: number) {
-    const position = await api.position(id);
-    if (position === null) return;
+  function visibleAnchor() {
+    if (!gallery || !tiles) return;
+    const top = gallery.scrollTop;
+    for (let i = Math.max(0,lineAt(lines,top)); i < lines.length; i++) {
+      const row = lines[i];
+      if (!row.count) continue;
+      const id = tiles.get(row.start)?.asset.id;
+      return id ? {id, offset:top - row.top} : undefined;
+    }
+  }
+
+  function navigation() { anchorVersion++; }
+
+  async function restoreAnchor(anchor: NonNullable<ReturnType<typeof visibleAnchor>>) {
+    const expected = view;
+    const session = status.sessionId;
+    const token = ++anchorVersion;
+    const top = gallery?.scrollTop;
+    const position = await api.position(anchor.id);
     await tick();
+    if (position === null || token !== anchorVersion || view !== expected || status.sessionId !== session ||
+        gallery?.scrollTop !== top) return;
     const row = positionLine(lines,position);
-    if (row && gallery) { gallery.scrollTop = row.top + offset; scroll = gallery.scrollTop; }
+    if (row && gallery) { gallery.scrollTop = row.top + anchor.offset; scroll = gallery.scrollTop; }
   }
 
-  function scrolled() { if (gallery) scroll = gallery.scrollTop; }
+  function scrolled() {
+    if (gallery && scroll !== gallery.scrollTop) { navigation(); scroll = gallery.scrollTop; }
+  }
 
   async function readView(preserve = true) {
     if (boxOrigin) { deferView = true; return; }
     const id = ++queryVersion;
-    const row = lines.slice(Math.max(0,lineAt(lines,scroll))).find((row) => row.count > 0);
-    const anchor = preserve && row ? page.get(row.start)?.asset.id : null;
-    const offset = row ? scroll - row.top : 0;
+    const session = status.sessionId;
     const next = await api.query({ ...filter });
-    if (id !== queryVersion) return;
+    if (id !== queryVersion || session !== status.sessionId) return;
+    const anchor = preserve ? visibleAnchor() : undefined;
     if (!view || view.id !== next.id || view.revision !== next.revision) {
       view = next;
       pageKey = '';
-      if (!preserve) { page = new Map(); gallery?.scrollTo(0,0); scroll = 0; }
-      if (anchor) await restoreAnchor(anchor,offset);
+      if (!preserve) { navigation(); page = undefined; gallery?.scrollTo(0,0); scroll = 0; }
+      if (anchor) void restoreAnchor(anchor).catch(showError);
     }
-    selection = next.selection;
+    if (next.selection.revision >= selection.revision) selection = next.selection;
     if (reference && !referenceOpened && new URLSearchParams(location.search).has('viewer') && next.count > 1) {
       referenceOpened = true;
       void open('p1');
@@ -126,9 +152,17 @@
         const next = await api.status();
         if (next.sessionId !== status.sessionId || (!next.device && status.device)) {
           closeViewer(false);
-          page = new Map();
+          navigation();
+          ++queryVersion;
+          ++pageVersion;
+          view = undefined;
+          page = undefined;
+          selection = empty;
           pageKey = '';
+          pageError = '';
           focusId = null;
+          gallery?.scrollTo(0,0);
+          scroll = 0;
         }
         if (next.state !== status.state && ['waiting','access'].includes(next.state)) {
           accessChecks++;
@@ -155,7 +189,9 @@
   onMount(() => {
     let dispose: (() => void) | undefined;
     let active = true;
-    void subscribe(() => { if (active) void refresh(); }).then((fn) => { if (active) dispose = fn; else fn(); }).catch(showError);
+    void subscribe(() => { if (active) void refresh(); }).then((fn) => {
+      if (active) { dispose = fn; void refresh(); } else fn();
+    }).catch(showError);
     void refresh();
     const observer = new ResizeObserver(dimensions);
     observer.observe(gallery);
@@ -163,30 +199,53 @@
     return () => { active = false; dispose?.(); observer.disconnect(); cancelAnimationFrame(boxFrame); };
   });
 
-  async function readTiles(currentView: View, visible: typeof viewport, samples: string[]) {
+  function publishViewport(ids: string[], session: string) {
+    return api.viewport(ids,session,++viewportVersion);
+  }
+
+  async function readTiles(currentView: View, visible: typeof viewport, selected: SelectionSummary, session: string, retry: number) {
     const start = visible[0]?.start ?? 0;
     const end = visible.at(-1);
     const count = end ? end.start + end.count - start : 0;
-    const key = [currentView.id,currentView.revision,start,count,selection.revision,status.sessionId].join(':');
+    const key = [currentView.id,currentView.revision,start,count,selected.revision,session,retry].join(':');
     if (count < 1 || key === pageKey) return;
     pageKey = key;
     const token = ++pageVersion;
+    const latest = () => token === pageVersion && view === currentView && status.sessionId === session;
+    pageError = '';
     try {
-      const tiles = await api.page(currentView,start,count);
-      if (token !== pageVersion) return;
-      await api.viewport([...tiles.map((tile) => tile.asset.id),...samples,...film.map((tile) => tile.asset.id)]);
-      if (token !== pageVersion) return;
-      page = new Map(tiles.map((tile,index) => [start + index,tile]));
+      const rows: Tile[] = [];
+      for (let offset = 0; offset < count; offset += 300) {
+        const request = () => api.page(currentView,start + offset,Math.min(300,count - offset));
+        try { rows.push(...await request()); }
+        catch {
+          await new Promise((resolve) => setTimeout(resolve,100));
+          if (!latest()) return;
+          rows.push(...await request());
+        }
+        if (!latest()) return;
+      }
+      const ids = [...film.map((tile) => tile.asset.id),...selected.samples,...rows.map((tile) => tile.asset.id)];
+      // The preview hint must never prevent a known tile from being clickable.
+      void publishViewport(ids,session).catch(() => { if (latest()) pageError = 'Не удалось запросить миниатюры'; });
+      page = {view:currentView,tiles:new Map(rows.map((tile,index) => [start + index,tile]))};
       if (restoreFrame) {
         restoreFrame = false;
         await tick();
-        if (focusId) focusTile(focusId);
+        if (latest() && focusId && !current && gallery.contains(document.activeElement)) focusTile(focusId);
       }
-    } catch { if (token === pageVersion) pageKey = ''; }
+    } catch {
+      if (latest()) pageError = 'Не удалось загрузить кадры';
+    }
   }
 
   $effect(() => {
-    if (view) void readTiles(view,viewport,selection.samples);
+    const currentView = view;
+    const visible = viewport;
+    const selected = selection;
+    const session = status.sessionId;
+    const retry = pageRetry;
+    if (currentView) untrack(() => void readTiles(currentView,visible,selected,session,retry));
   });
 
   $effect(() => {
@@ -195,10 +254,14 @@
   });
 
   function select(action: Select) {
-    const active = view;
-    if (!active) return selectionQueue;
+    const session = status.sessionId;
+    const currentFilter = filter;
     selectionQueue = selectionQueue.then(async () => {
-      selection = await api.select(active,action);
+      const active = view;
+      if (!active || status.sessionId !== session || filter !== currentFilter) return;
+      const summary = await api.select(active,action);
+      if (status.sessionId !== session) return;
+      selection = summary;
       if (current) {
         const pos = await api.position(current.asset.id);
         const row = pos !== null ? (await api.page(active,pos,1))[0] : null;
@@ -223,18 +286,20 @@
   async function open(id: string) {
     const active = view;
     if (!active) return;
+    navigation();
+    const session = status.sessionId;
     const token = ++previewRequest;
     const pos = await api.position(id);
-    if (pos === null || token !== previewRequest) return;
+    if (pos === null || token !== previewRequest || view !== active) return;
     const group = active.days.find((day) => pos >= day.start && pos < day.start + day.count);
     const start = group ? Math.max(group.start, Math.min(pos - 4,group.start + group.count - 10)) : Math.max(0,pos - 4);
     const count = group ? Math.min(10,group.start + group.count - start) : 10;
     const tiles = await api.page(active,start,count);
-    if (token !== previewRequest) return;
+    if (token !== previewRequest || session !== status.sessionId) return;
     const target = tiles.find((tile) => tile.asset.id === id);
     if (!target) return;
-    await api.viewport([...tiles.map((tile) => tile.asset.id),...Array.from(page.values(), (tile) => tile.asset.id),...selection.samples]);
-    if (token !== previewRequest) return;
+    void publishViewport([...tiles.map((tile) => tile.asset.id),...selection.samples,
+      ...Array.from(page?.tiles.values() ?? [], (tile) => tile.asset.id)],session).catch(showError);
     film = tiles;
     current = target;
     await tick();
@@ -243,7 +308,7 @@
 
   async function doubleClick(id: string) {
     await select({type:'restore'});
-    await open(id);
+    await open(id).catch(showError);
   }
 
   async function step(delta: number) {
@@ -264,10 +329,12 @@
 
   async function moveFocus(delta: number, extending: boolean, add: boolean) {
     if (!view?.count || !gallery) return;
+    const active = view;
+    const token = ++anchorVersion;
     const pos = focusId ? await api.position(focusId) : null;
-    const next = clamp(0,(pos ?? (delta > 0 ? -1 : 0)) + delta,view.count - 1);
-    const [tile] = await api.page(view,next,1);
-    if (!tile) return;
+    const next = clamp(0,(pos ?? (delta > 0 ? -1 : 0)) + delta,active.count - 1);
+    const [tile] = await api.page(active,next,1);
+    if (!tile || active !== view || token !== anchorVersion) return;
     focusId = tile.asset.id;
     const line = positionLine(lines,next);
     if (line && (line.top < scroll || line.top + line.height > scroll + height - 90)) {
@@ -287,7 +354,7 @@
     if (current) {
       if (event.key === 'Escape') { event.preventDefault(); closeViewer(); }
       else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-        event.preventDefault(); void step(event.key === 'ArrowLeft' ? -1 : 1);
+        event.preventDefault(); void step(event.key === 'ArrowLeft' ? -1 : 1).catch(showError);
       } else if (multi && event.code === 'Space') {
         event.preventDefault(); void select({type:'toggle',id:current.asset.id});
       }
@@ -297,12 +364,14 @@
     if (multi && event.key.toLowerCase() === 'a') { event.preventDefault(); void select({type:'all'}); return; }
     if (event.key === 'Escape') { event.preventDefault(); void select({type:'clear'}); return; }
     if (multi && event.code === 'Space' && focusId) { event.preventDefault(); void select({type:'toggle',id:focusId}); return; }
-    if (event.key === 'Enter' && focusId) { event.preventDefault(); void open(focusId); return; }
+    if (event.key === 'Enter' && focusId) { event.preventDefault(); void open(focusId).catch(showError); return; }
     const moves: Record<string,number> = { ArrowLeft:-1,ArrowRight:1,ArrowUp:-layout.rowSize,ArrowDown:layout.rowSize };
-    if (event.key in moves) { event.preventDefault(); void moveFocus(moves[event.key],event.shiftKey,multi); }
+    if (event.key in moves) { event.preventDefault(); void moveFocus(moves[event.key],event.shiftKey,multi).catch(showError); }
+    else if (['PageUp','PageDown','Home','End',' '].includes(event.key)) navigation();
   }
 
   function beginBox(event: PointerEvent) {
+    navigation();
     if (!view || event.button !== 0 || (event.target as Element).closest('button')) return;
     boxOrigin = {x:event.clientX,y:event.clientY,scroll,toggle:event.ctrlKey || event.metaKey,pointer:event.pointerId,view};
   }
@@ -380,11 +449,9 @@
   }
 
   function changeZoom(value: number) {
-    const row = lines.slice(Math.max(0,lineAt(lines,scroll))).find((line) => line.count > 0);
-    const id = row ? page.get(row.start)?.asset.id : undefined;
-    const offset = row ? scroll - row.top : 0;
+    const anchor = visibleAnchor();
     zoom = clamp(1,value,7);
-    if (id) void restoreAnchor(id,offset);
+    if (anchor) void restoreAnchor(anchor).catch(showError);
   }
 
   function filterKind(kind: Kind | null) {
@@ -393,6 +460,7 @@
   }
 
   function jump(key: string) {
+    navigation();
     const line = lines.find((line) => (line.day.date?.slice(0,7) ?? '') === key);
     if (line && gallery) gallery.scrollTop = line.top;
     submenu = null;
@@ -447,18 +515,25 @@
     catch (error) { showError(error); }
   }
 
-  async function reconnect() {
+  async function showDevices() {
+    modal = 'devices';
+    deviceChoices = [];
     try {
-      const choices = await api.devices();
-      if (choices.length > 1) { deviceChoices = choices; modal = 'devices'; }
-      else { await api.reconnect(); }
+      deviceChoices = await api.devices();
     } catch (error) { showError(error); }
+  }
+
+  async function reconnect(choice: number | null = null) {
+    modal = null;
+    try { await api.reconnect(choice); }
+    catch (error) { showError(error); }
   }
 
   const messages: Record<string,string> = {
     waiting:'Подключите iPhone кабелем передачи данных', discovering:'Ищем подключённый iPhone…',
     opening:'Проверяем доступ к снимкам…', ready:'Нет доступных кадров', scanning:'Читаем медиатеку…',
     partial:'Медиатека прочитана частично', choose:'Выберите устройство', busy:'Закройте другой импорт и повторите подключение', access:'Разблокируйте iPhone и проверьте запрос «Доверять»',
+    error:'Не удалось прочитать медиатеку',
   };
   const jobNames: Record<string,string> = {
     running:'Копирование', queued:'Подготовка', paused:'Копирование приостановлено',
@@ -470,19 +545,19 @@
 
 <div class="workspace" data-material={layoutMode} data-session={status.sessionId}>
   <div class="chrome">
-    <TitleBar device={status.device} {history} {reconnect} />
+    <TitleBar device={status.device} devicesOpen={modal === 'devices'} {history} showDevices={() => void showDevices()} />
     <LibraryToolbar {month} kind={filter.kind} {zoom} pickMonth={() => submenu = submenu === 'calendar' ? null : 'calendar'}
       pickKind={filterKind} {changeZoom} toggleFilter={() => submenu = submenu === 'filter' ? null : 'filter'} />
   </div>
   <!-- svelte-ignore a11y_no_noninteractive_tabindex (keyboard selection starts in the scroll region) -->
-  <main class="gallery" aria-label="Медиатека" tabindex="0" bind:this={gallery} onscroll={scrolled} onpointerdown={beginBox}>
+  <main class="gallery" aria-label="Медиатека" tabindex="0" bind:this={gallery} onscroll={scrolled} onwheel={navigation} onpointerdown={beginBox}>
     <div class="ledger" bind:this={ledger} style:height={layout.height + 'px'}>
       {#each viewport as line (line.row === -1 ? 'day-' + line.day.date : line.day.date + '/' + line.row)}
         <div class="virtual-line" style:top={line.top + 'px'}>
           {#if line.row === -1}
             <DayHeader date={line.day.date} select={() => void select({type:'day',date:line.day.date})} />
           {:else}
-            <PhotoRow {line} cells={Array.from({length:line.count},(_,i) => page.get(line.start + i))}
+            <PhotoRow {line} cells={Array.from({length:line.count},(_,i) => tiles?.get(line.start + i))}
               rowSize={layout.rowSize} session={status.sessionId} {focusId} {click} open={doubleClick}
               toggle={(id) => void select({type:'toggle',id})} />
           {/if}
@@ -491,13 +566,16 @@
     </div>
     {#if !view?.count}
       <div class="empty"><strong>{messages[status.state] ?? 'Медиатека недоступна'}</strong>
-        {#if ['waiting','access','busy','choose','partial'].includes(status.state)}<button onclick={reconnect}>Повторить подключение</button>{/if}
+        {#if status.deviceError && status.state !== 'waiting'}<span>{status.deviceError}</span>{/if}
+        {#if status.state === 'choose'}<button onclick={showDevices}>Выбрать устройство</button>
+        {:else if ['waiting','access','busy','partial','error'].includes(status.state)}<button onclick={() => reconnect()}>Повторить подключение</button>{/if}
         {#if offerApple && ['waiting','access'].includes(status.state)}<button onclick={() => modal = 'apple'}>Установить Apple Devices</button>{/if}
       </div>
     {/if}
   </main>
-  {#if status.state === 'partial' || status.state === 'scanning' && view?.count}
-    <span class="scan-state" role="status">{messages[status.state]}</span>
+  {#if pageError}<div class="page-error" role="status">{pageError} <button onclick={() => pageRetry++}>Повторить</button></div>{/if}
+  {#if status.state === 'partial' || status.found && (status.state === 'scanning' || status.state === 'ready' && !reference)}
+    <span class="scan-state" role="status" title={status.deviceError ?? undefined}>{status.state === 'ready' ? 'Найдено' : messages[status.state] + ' ·'} {quantity(status.found,['объект','объекта','объектов'])}</span>
   {/if}
   {#if selection.count && !current}
     <SelectionDock {selection} folder={status.destination} session={status.sessionId} busy={activeScopes || actionPending}
@@ -528,8 +606,8 @@
 {/if}
 
 {#if current && !modal}
-  <PhotoViewer tile={current} tiles={film} session={status.sessionId} close={() => closeViewer()} navigate={open}
-    {step} toggle={() => {if (current) void select({type:'toggle',id:current.asset.id});}} />
+  <PhotoViewer tile={current} tiles={film} session={status.sessionId} close={() => closeViewer()} navigate={(id) => void open(id).catch(showError)}
+    step={(delta) => void step(delta).catch(showError)} toggle={() => {if (current) void select({type:'toggle',id:current.asset.id});}} />
 {/if}
 {#if rectangle}<div class="selection-box" style:left={rectangle.x + 'px'} style:top={rectangle.y + 'px'} style:width={rectangle.w + 'px'} style:height={rectangle.h + 'px'}></div>{/if}
 
@@ -607,8 +685,13 @@
     </div>
   {:else if modal === 'devices'}
     <h2>Устройства</h2>
+    <p>{status.device ? `${status.device} · ` : ''}{status.state === 'ready' && view?.count ? 'Подключено' : messages[status.state]}</p>
+    {#if status.deviceError}<p>{status.deviceError}</p>{/if}
     <div class="job-actions">
-      {#each deviceChoices as device,index}<button onclick={() => {modal = null; void api.reconnect(index);}}>{device}</button>{/each}
+      {#if deviceChoices.length > 1}
+        {#each deviceChoices as device,index}<button disabled={activeScopes || connecting} onclick={() => reconnect(index)}>{device}</button>{/each}
+      {/if}
+      <button disabled={activeScopes || connecting || (deviceChoices.length > 1 && !status.device)} onclick={() => reconnect()}>Переподключить</button>
       <button onclick={() => modal = null}>Закрыть</button>
     </div>
   {/if}

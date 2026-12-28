@@ -74,6 +74,10 @@ fn day(date: &Option<String>) -> Option<&str> {
 }
 
 impl Catalog {
+    pub fn count(&self) -> u32 {
+        self.entries.len() as u32
+    }
+
     pub fn revision(&self) -> u32 {
         self.revision
     }

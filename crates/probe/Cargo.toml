@@ -7,6 +7,8 @@ publish.workspace = true
 [dependencies]
 luciveho-source.workspace = true
 luciveho-source-wpd.workspace = true
+luciveho-core.workspace = true
+luciveho-protocol.workspace = true
 serde_json.workspace = true
 
 [features]

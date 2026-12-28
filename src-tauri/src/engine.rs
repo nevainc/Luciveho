@@ -7,6 +7,7 @@ use luciveho_core::{
 use luciveho_protocol::{
     Device, Filter, Folder, PlanInfo, Reply, Request, Select, Status, Tile, View,
 };
+use luciveho_source::SourceError;
 use luciveho_store::{FileEntry, Job, Result, Store};
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +23,8 @@ use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 2048;
+const PHOTO_PREVIEW_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct SourceConfig {
@@ -43,32 +46,34 @@ struct Model {
     device: Option<Device>,
     devices: Vec<Device>,
     state: String,
+    device_error: Option<String>,
     folder: Option<Folder>,
     plan: Option<Plan>,
     session: u64,
     job: Option<String>,
     viewport: HashSet<String>,
+    viewport_version: u32,
 }
 
 #[derive(Default)]
 struct Cache {
-    data: HashMap<(String, bool), Arc<[u8]>>,
-    order: VecDeque<(String, bool)>,
+    data: HashMap<(u64, String, bool), Arc<[u8]>>,
+    order: VecDeque<(u64, String, bool)>,
     len: usize,
 }
 
 impl Cache {
-    fn get(&mut self, key: &(String, bool)) -> Option<Arc<[u8]>> {
+    fn get(&mut self, key: &(u64, String, bool)) -> Option<Arc<[u8]>> {
         let bytes = self.data.get(key)?.clone();
         self.order.retain(|candidate| candidate != key);
         self.order.push_back(key.clone());
         Some(bytes)
     }
-    fn put(&mut self, key: (String, bool), data: &[u8]) {
+    fn put(&mut self, key: (u64, String, bool), data: &[u8]) {
         if data.len() > CACHE_BYTES || self.data.contains_key(&key) {
             return;
         }
-        while self.len + data.len() > CACHE_BYTES {
+        while self.len + data.len() > CACHE_BYTES || self.data.len() >= CACHE_ENTRIES {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
@@ -135,11 +140,13 @@ impl Engine {
                 device: None,
                 devices: vec![],
                 state: "waiting".into(),
+                device_error: None,
                 plan: None,
                 folder,
                 session: 0,
                 job: latest.map(|job| job.id),
                 viewport: HashSet::new(),
+                viewport_version: 0,
             }),
         });
         if let Some(job) = recoverable {
@@ -157,12 +164,14 @@ impl Engine {
     }
 
     pub fn status(&self) -> Result<Status> {
-        let (session, device, state, folder, job) = {
+        let (session, device, state, found, device_error, folder, job) = {
             let model = self.model.lock().unwrap();
             (
                 model.session,
                 model.device.as_ref().map(|d| d.name.clone()),
                 model.state.clone(),
+                model.catalog.count(),
+                model.device_error.clone(),
                 model.folder.clone(),
                 model.job.clone(),
             )
@@ -181,6 +190,8 @@ impl Engine {
             sequence: self.sequence.load(Ordering::Acquire),
             device,
             state,
+            found,
+            device_error,
             destination: folder,
             job,
         })
@@ -197,76 +208,99 @@ impl Engine {
     }
 
     pub fn connect(self: &Arc<Self>, choice: Option<usize>) {
+        self.connect_inner(choice, true);
+    }
+
+    fn connect_inner(self: &Arc<Self>, choice: Option<usize>, interactive: bool) {
         if self.running.load(Ordering::Acquire) || self.scanning.swap(true, Ordering::AcqRel) {
             return;
         }
+        let wanted = {
+            let model = self.model.lock().unwrap();
+            choice
+                .and_then(|index| model.devices.get(index))
+                .or(model.device.as_ref())
+                .map(|device| device.id.clone())
+        };
         let engine = self.clone();
         std::thread::spawn(move || {
-            let result = engine.scan(choice);
-            if let Err(error) = result {
+            let result = engine.scan(wanted.as_deref(), interactive);
+            let changed = if let Err(error) = result {
                 let mut model = engine.model.lock().unwrap();
-                model.state = if model.device.is_some() && model.catalog.revision() > 0 {
+                let source = error.downcast_ref::<SourceError>();
+                let state = if model.device.is_some() && model.catalog.revision() > 0 {
                     "partial"
-                } else if !engine.config.fixture
-                    && error
-                        .downcast_ref::<luciveho_source::SourceError>()
-                        .is_some_and(|e| e.code == "platform")
-                {
-                    "waiting"
-                } else if error
-                    .downcast_ref::<luciveho_source::SourceError>()
-                    .is_some_and(|e| e.code == "busy")
-                {
-                    "busy"
                 } else {
-                    "access"
-                }
-                .into();
-            }
+                    match source.map(|failure| failure.code.as_str()) {
+                        Some("platform") if !engine.config.fixture => "waiting",
+                        Some("access") => "access",
+                        Some("busy") => "busy",
+                        Some("disconnected") => "waiting",
+                        _ => "error",
+                    }
+                };
+                let detail = source.map(|failure| failure.detail.clone());
+                let changed = model.state != state || model.device_error != detail;
+                model.state = state.into();
+                model.device_error = detail;
+                changed
+            } else {
+                engine.model.lock().unwrap().device.is_some()
+            };
             engine.scanning.store(false, Ordering::Release);
-            engine.emit("device-state");
+            if changed {
+                engine.emit("device-state");
+            }
         });
     }
 
-    fn scan(&self, choice: Option<usize>) -> Result<()> {
+    fn scan(&self, wanted: Option<&str>, interactive: bool) -> Result<()> {
+        let previous = self.host.lock().unwrap().take();
+        drop(previous);
+        if interactive {
+            let mut model = self.model.lock().unwrap();
+            model.state = "discovering".into();
+            model.device_error = None;
+            drop(model);
+            self.emit("device-state");
+        }
         let mut host = DeviceHost::spawn(
             &self.config.executable,
             &self.config.env,
             Duration::from_secs(8),
         )?;
-        let session = host.session();
-        {
-            let mut model = self.model.lock().unwrap();
-            model.state = "discovering".into();
-            model.session = session;
-            model.catalog = Catalog::default();
-            model.viewport.clear();
-            model.plan = None;
-            model.device = None;
-        }
-        *self.previews.lock().unwrap() = Cache::default();
-        self.emit("device-state");
         let (Reply::Devices { devices }, _) = host.call(Request::Discover)? else {
             return Err("Не удалось обнаружить устройства".into());
         };
         let device = if devices.len() == 1 {
             devices.first().cloned()
         } else {
-            choice.and_then(|index| devices.get(index).cloned())
+            wanted.and_then(|id| devices.iter().find(|device| device.id == id).cloned())
         };
-        {
+        let changed = {
             let mut model = self.model.lock().unwrap();
+            let old_state = model.state.clone();
             model.devices = devices;
-            model.state = if model.devices.is_empty() {
-                "waiting"
-            } else if device.is_none() {
-                "choose"
-            } else {
-                "opening"
+            if device.is_none() {
+                model.state = if model.devices.is_empty() {
+                    "waiting"
+                } else {
+                    "choose"
+                }
+                .into();
+                model.device = None;
+                model.catalog = Catalog::default();
+                model.device_error = None;
+                model.viewport.clear();
+                model.plan = None;
+            } else if interactive || model.state == "waiting" {
+                model.state = "opening".into();
             }
-            .into();
+            model.state != old_state
+        };
+        if changed {
+            self.emit("device-state");
         }
-        self.emit("device-state");
         let Some(device) = device else {
             return Ok(());
         };
@@ -275,14 +309,22 @@ impl Engine {
         };
         {
             let mut model = self.model.lock().unwrap();
+            model.session = host.session();
+            model.catalog = Catalog::default();
+            model.viewport.clear();
+            model.viewport_version = 0;
+            model.plan = None;
             model.device = Some(device);
             model.state = "scanning".into();
+            model.device_error = None;
         }
+        *self.previews.lock().unwrap() = Cache::default();
         *self.host.lock().unwrap() = Some(host);
         self.emit("device-state");
         let mut cursor = 0;
         let mut partial = false;
-        let mut batches = 0;
+        let mut emitted = false;
+        let mut last_update = Instant::now();
         loop {
             let (
                 Reply::Page {
@@ -297,15 +339,20 @@ impl Engine {
                 .unwrap()
                 .as_mut()
                 .ok_or("Источник отключён")?
-                .call(Request::Enumerate { cursor, limit: 256 })?
+                .call(Request::Enumerate { cursor, limit: 48 })?
             else {
                 return Err("Не удалось прочитать страницу".into());
             };
             partial |= failed;
+            let new_resources = !resources.is_empty();
             self.model.lock().unwrap().catalog.insert(resources);
-            batches += 1;
-            if batches == 1 || batches % 12 == 0 || next.is_none() {
+            if (new_resources && !emitted)
+                || last_update.elapsed() >= Duration::from_secs(1)
+                || next.is_none()
+            {
                 self.emit("scan-batch");
+                emitted |= new_resources;
+                last_update = Instant::now();
             }
             let Some(next) = next.filter(|&next| next > cursor) else {
                 break;
@@ -336,20 +383,29 @@ impl Engine {
                     let model = engine.model.lock().unwrap();
                     (model.state.clone(), model.device.clone())
                 };
-                if matches!(state.as_str(), "waiting" | "access" | "busy") {
-                    engine.connect(None);
+                if matches!(state.as_str(), "waiting" | "access" | "busy" | "choose" | "error") {
+                    engine.connect_inner(None, false);
                 } else if let Some(device) = device {
                     let Ok(mut guard) = engine.host.try_lock() else {
                         continue;
                     };
-                    let present = guard.as_mut().is_some_and(|host| {
-                    matches!(host.call(Request::Discover),Ok((Reply::Devices { devices },_)) if devices.iter().any(|d| d.id == device.id))
-                });
-                    if !present {
+                    let devices =
+                        guard
+                            .as_mut()
+                            .and_then(|host| match host.call(Request::Discover) {
+                                Ok((Reply::Devices { devices }, _)) => Some(devices),
+                                _ => None,
+                            });
+                    if devices
+                        .as_ref()
+                        .is_some_and(|devices| devices.iter().any(|d| d.id == device.id))
+                    {
+                        engine.model.lock().unwrap().devices = devices.unwrap_or_default();
+                    } else {
                         guard.take();
                         drop(guard);
                         engine.disconnect();
-                        engine.connect(None);
+                        engine.connect_inner(None, false);
                     }
                 }
             }
@@ -362,6 +418,7 @@ impl Engine {
             model.catalog = Catalog::default();
             model.device = None;
             model.state = "waiting".into();
+            model.device_error = None;
             model.viewport.clear();
             model.plan = None;
         }
@@ -400,41 +457,60 @@ impl Engine {
             .select(action, view, revision)?)
     }
 
-    pub fn viewport(&self, ids: Vec<String>) {
-        self.model.lock().unwrap().viewport = ids.into_iter().take(350).collect();
+    pub fn viewport(&self, ids: Vec<String>, session: u64, version: u32) {
+        let mut model = self.model.lock().unwrap();
+        if model.session == session && version > model.viewport_version {
+            model.viewport_version = version;
+            model.viewport = ids.into_iter().take(350).collect();
+        }
     }
 
     pub fn preview(&self, id: String, large: bool) -> Result<Vec<u8>> {
-        let _decode = self.decode.lock().unwrap();
-        let key = (id.clone(), large);
+        let retry = || SourceError::new("previewRetry", "Повторите запрос миниатюры");
         let (resource, session) = {
             let model = self.model.lock().unwrap();
-            if model.device.is_none() || (!large && !model.viewport.contains(&id)) {
+            if model.device.is_none() {
                 return Ok(Vec::new());
             }
             (model.catalog.preview_resource(&id), model.session)
         };
+        let key = (session, id.clone(), large);
         if let Some(bytes) = self.previews.lock().unwrap().get(&key) {
             return Ok(bytes.to_vec());
         }
         let Some(resource) = resource else {
             return Ok(Vec::new());
         };
-        if self.running.load(Ordering::Acquire) {
-            return Ok(Vec::new());
+        if !self.model.lock().unwrap().viewport.contains(&id) {
+            return Err(retry().into());
         }
+        if self.running.load(Ordering::Acquire) {
+            return Err(retry().into());
+        }
+        let _decode = self.decode.try_lock().map_err(|_| retry())?;
         let bytes = {
             let mut guard = self.host.lock().unwrap();
             let Some(host) = guard.as_mut().filter(|h| h.session() == session) else {
-                return Ok(Vec::new());
+                return Err(retry().into());
             };
+            if self.running.load(Ordering::Acquire) {
+                return Err(retry().into());
+            }
             match host.call(Request::Thumbnail {
                 id: resource.id.clone(),
                 large,
             }) {
-                Ok((Reply::Image, bytes)) => bytes,
+                Ok((Reply::Image, bytes)) if !bytes.is_empty() => bytes,
+                Err(error)
+                    if matches!(
+                        error.code.as_str(),
+                        "busy" | "access" | "timeout" | "disconnected"
+                    ) =>
+                {
+                    return Err(retry().into());
+                }
                 _ if resource.kind == luciveho_protocol::Kind::Photo
-                    && resource.bytes.is_some_and(|n| n <= 8 * 1024 * 1024)
+                    && resource.bytes.is_some_and(|n| n <= PHOTO_PREVIEW_LIMIT)
                     && large =>
                 {
                     let mut bytes = vec![];
@@ -445,7 +521,8 @@ impl Engine {
                         loop {
                             match host.call(Request::NextBlock) {
                                 Ok((Reply::Block, block))
-                                    if bytes.len() + block.len() <= 8 * 1024 * 1024 =>
+                                    if bytes.len() + block.len()
+                                        <= PHOTO_PREVIEW_LIMIT as usize =>
                                 {
                                     bytes.extend(block)
                                 }
@@ -463,11 +540,12 @@ impl Engine {
                 _ => Vec::new(),
             }
         };
-        if bytes.is_empty() {
-            return Ok(bytes);
-        }
-        let data =
-            crate::preview::decode(&bytes, if large { 2400 } else { 720 }).unwrap_or_default();
+        let data = if bytes.is_empty() {
+            bytes
+        } else {
+            luciveho_core::preview::decode(&bytes, if large { 2400 } else { 720 })
+                .unwrap_or_default()
+        };
         if self.model.lock().unwrap().session != session {
             return Ok(Vec::new());
         }
