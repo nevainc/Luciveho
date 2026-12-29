@@ -176,7 +176,11 @@ pub fn count_stream(
             .ok_or("Размер переполнен")?;
         if length > limit {
             stream.cancel();
-            return Err("Длина потока превышает допустимую".into());
+            return Err(luciveho_source::SourceError::new(
+                "streamLimit",
+                "Длина потока превышает допустимую",
+            )
+            .into());
         }
         output.write_all(&bytes)?;
         observed(&bytes);
@@ -210,13 +214,28 @@ fn copy_once(
         Ok(length) => length,
         Err(error) => {
             stream.cancel();
+            if row.expected.is_some_and(|expected| expected <= limit)
+                && error
+                    .downcast_ref::<luciveho_source::SourceError>()
+                    .is_some_and(|error| error.code == "streamLimit")
+            {
+                return Err(luciveho_source::SourceError::new(
+                    "sourceLength",
+                    "iPhone передал больше данных, чем заявлено для файла",
+                )
+                .into());
+            }
             return Err(error);
         }
     };
     if row.expected.is_some_and(|expected| expected != length)
         || (length == 0 && row.kind != luciveho_protocol::Kind::Sidecar)
     {
-        return Err("Полученная длина не совпала с ожидаемой".into());
+        return Err(luciveho_source::SourceError::new(
+            "sourceLength",
+            "Размер полученного файла не совпал с размером в каталоге",
+        )
+        .into());
     }
     Ok((length, format!("{:x}", digest.finalize())))
 }
@@ -236,7 +255,7 @@ fn write_stream(
             if control.load(Ordering::Acquire) == RUN
                 && error
                     .downcast_ref::<luciveho_source::SourceError>()
-                    .is_some_and(|e| e.code == "busy") =>
+                    .is_some_and(|e| matches!(e.code.as_str(), "busy" | "readFault")) =>
         {
             file.set_len(0)?;
             file.rewind()?;
@@ -571,6 +590,7 @@ pub fn execute(
     let mut rows = store.lock().unwrap().files(&job.id)?;
     store.lock().unwrap().set_job(&job.id, "running")?;
     let mut state = "finished";
+    let mut consecutive_source_faults = 0;
     let mut directories = HashMap::new();
     for group in rows.chunk_by_mut(|left, right| left.item == right.item) {
         if control.load(Ordering::Acquire) != RUN {
@@ -592,6 +612,16 @@ pub fn execute(
             }
             let io = error.downcast_ref::<io::Error>();
             let source = error.downcast_ref::<luciveho_source::SourceError>();
+            if source.is_some_and(|error| {
+                matches!(
+                    error.code.as_str(),
+                    "readFault" | "sourceFormat" | "sourceLength"
+                )
+            }) {
+                consecutive_source_faults += 1;
+            } else {
+                consecutive_source_faults = 0;
+            }
             let interrupted = source.is_some_and(|error| {
                 matches!(error.code.as_str(), "disconnected" | "timeout" | "access")
             });
@@ -611,10 +641,16 @@ pub fn execute(
                 row.error = Some(error.to_string());
                 store.lock().unwrap().put_file(&job.id, row)?;
             }
-            if interrupted || disk_unavailable {
-                state = if interrupted { "interrupted" } else { "paused" };
+            if interrupted || consecutive_source_faults >= 3 || disk_unavailable {
+                state = if disk_unavailable {
+                    "paused"
+                } else {
+                    "interrupted"
+                };
                 break;
             }
+        } else {
+            consecutive_source_faults = 0;
         }
         report(0);
     }

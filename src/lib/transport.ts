@@ -22,7 +22,7 @@ export const api = {
   position: (id: string) => call<number | null>('position', { id }),
   select: (view: View, action: Select) => call<SelectionSummary>('select', { action, view: view.id, revision: view.revision }),
   viewport: (ids: string[], sessionId: string, version: number) => call<void>('set_viewport', { ids, sessionId, version }),
-  preview: (id: string, large: boolean) => call<ArrayBuffer>('preview', { id, large }),
+  preview: (id: string, large: boolean, sharp = false) => call<ArrayBuffer>('preview', { id, large, sharp }),
   destination: () => call<Folder | null>('pick_destination'),
   forgetDestination: () => call<void>('forget_destination'),
   plan: (token: string, revision: number, byMonth: boolean, allowPartial: boolean) =>
@@ -35,9 +35,10 @@ export const api = {
   clearHistory: () => call<void>('clear_history'),
   openResult: (id: string) => call<void>('open_result', { id }),
 };
-export async function subscribe(update: () => void) {
-  if (browser) return (await browser).subscribe(update);
+export async function subscribe(update: (catalogChanged: boolean) => void) {
+  if (browser) return (await browser).subscribe(() => update(true));
   if (!native) return () => {};
-  const listeners = await Promise.all(['device-state','scan-batch','progress','finished'].map((topic) => listen(topic, update)));
+  const listeners = await Promise.all(['device-state','scan-batch','progress','finished'].map((topic) =>
+    listen(topic, () => update(topic !== 'progress'))));
   return () => listeners.forEach((remove) => remove());
 }

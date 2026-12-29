@@ -54,6 +54,8 @@ fn error(operation: &'static str, error: windows::core::Error) -> SourceError {
         0x80070005 | 0x800704ec => "access",
         0x80070020 | 0x800700aa => "busy",
         0x8007048f | 0x8007001f | 0x80070037 | 0x800706ba => "disconnected",
+        0x8007001e | 0x80042007 => "readFault",
+        0x8007065d => "sourceFormat",
         _ => "wpd",
     };
     SourceError::new(category, format!("{operation} · HRESULT 0x{code:08X}"))

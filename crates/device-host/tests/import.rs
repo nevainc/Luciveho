@@ -428,6 +428,59 @@ fn pause_finishes_started_file_and_cancel_preserves_unknown_part() {
 }
 
 #[test]
+fn repeated_device_read_faults_interrupt_without_failing_the_remaining_queue() {
+    #[derive(Default)]
+    struct Faults(usize);
+    impl Stream for Faults {
+        fn begin(&mut self, _: &str) -> Result<()> {
+            self.0 += 1;
+            Err(luciveho_source::SourceError::new("readFault", "short USB transfer").into())
+        }
+        fn next(&mut self, _: &mut Vec<u8>) -> Result<bool> {
+            unreachable!("no read after failed open")
+        }
+        fn cancel(&mut self) {}
+    }
+
+    let temp = tempdir().unwrap();
+    let root = temp.path().join("photos");
+    fs::create_dir(&root).unwrap();
+    let store = Mutex::new(Store::open(&temp.path().join("log.sqlite")).unwrap());
+    let (_host, resources) = start("");
+    let (job, rows) = import::new_job(
+        "fake-prism".into(),
+        &root,
+        false,
+        resources
+            .into_iter()
+            .take(4)
+            .map(|r| (r.id.clone(), vec![r]))
+            .collect(),
+    )
+    .unwrap();
+    store.lock().unwrap().add_job(&job, &rows).unwrap();
+    let mut faults = Faults::default();
+    run(&store, &job, &mut faults);
+
+    let store = store.lock().unwrap();
+    let result = store.status(&job.id).unwrap();
+    assert_eq!(
+        (result.state.as_str(), result.copied, result.failed),
+        ("interrupted", 0, 3)
+    );
+    assert_eq!(faults.0, 6);
+    assert_eq!(
+        store
+            .files(&job.id)
+            .unwrap()
+            .iter()
+            .filter(|row| row.state == "pending")
+            .count(),
+        1
+    );
+}
+
+#[test]
 fn busy_resource_restarts_once_without_publishing_a_partial_copy() {
     struct Busy<'a> {
         host: &'a mut DeviceHost,

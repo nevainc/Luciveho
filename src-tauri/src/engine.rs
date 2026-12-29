@@ -56,21 +56,30 @@ struct Model {
     viewport_version: u32,
 }
 
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+pub enum PreviewSize {
+    Thumbnail,
+    Viewer,
+    SharpTile,
+}
+
+type PreviewKey = (u64, String, PreviewSize);
+
 #[derive(Default)]
 struct Cache {
-    data: HashMap<(u64, String, bool), Arc<[u8]>>,
-    order: VecDeque<(u64, String, bool)>,
+    data: HashMap<PreviewKey, Arc<[u8]>>,
+    order: VecDeque<PreviewKey>,
     len: usize,
 }
 
 impl Cache {
-    fn get(&mut self, key: &(u64, String, bool)) -> Option<Arc<[u8]>> {
+    fn get(&mut self, key: &PreviewKey) -> Option<Arc<[u8]>> {
         let bytes = self.data.get(key)?.clone();
         self.order.retain(|candidate| candidate != key);
         self.order.push_back(key.clone());
         Some(bytes)
     }
-    fn put(&mut self, key: (u64, String, bool), data: &[u8]) {
+    fn put(&mut self, key: PreviewKey, data: &[u8]) {
         if data.len() > CACHE_BYTES || self.data.contains_key(&key) {
             return;
         }
@@ -496,7 +505,7 @@ impl Engine {
         }
     }
 
-    pub fn preview(&self, id: String, large: bool) -> Result<Vec<u8>> {
+    pub fn preview(&self, id: String, size: PreviewSize) -> Result<Vec<u8>> {
         let retry = || SourceError::new("previewRetry", "Повторите запрос миниатюры");
         let (resource, session) = {
             let model = self.model.lock().unwrap();
@@ -505,7 +514,7 @@ impl Engine {
             }
             (model.catalog.preview_resource(&id), model.session)
         };
-        let key = (session, id.clone(), large);
+        let key = (session, id.clone(), size);
         if let Some(bytes) = self.previews.lock().unwrap().get(&key) {
             return Ok(bytes.to_vec());
         }
@@ -518,18 +527,30 @@ impl Engine {
         if self.running.load(Ordering::Acquire) {
             return Err(retry().into());
         }
+        let large = size == PreviewSize::Viewer;
         let original = large && resource.kind == Kind::Photo;
+        let sharp = size == PreviewSize::SharpTile;
+        if sharp && resource.kind != Kind::Photo {
+            return Ok(Vec::new());
+        }
         let _decode = self.decode.try_lock().map_err(|_| retry())?;
         let bytes = {
             let mut guard = self.host.lock().unwrap();
             let Some(host) = guard.as_mut().filter(|h| h.session() == session) else {
                 return Err(retry().into());
             };
-            if self.running.load(Ordering::Acquire) {
+            if self.running.load(Ordering::Acquire)
+                || (sharp && self.scanning.load(Ordering::Acquire))
+            {
                 return Err(retry().into());
             }
-            if original {
-                preview::read_original(host, &resource).map_err(|error| {
+            if original || sharp {
+                let result = if original {
+                    preview::read_original(host, &resource)
+                } else {
+                    preview::read_tile(host, &resource)
+                };
+                result.map_err(|error| {
                     if error
                         .downcast_ref::<SourceError>()
                         .is_some_and(preview_can_retry)
@@ -559,7 +580,12 @@ impl Engine {
         } else if bytes.is_empty() {
             bytes
         } else {
-            preview::decode(&bytes, if large { 2400 } else { 720 }).unwrap_or_default()
+            let edge = match size {
+                PreviewSize::Thumbnail => 720,
+                PreviewSize::Viewer => 2400,
+                PreviewSize::SharpTile => preview::SHARP_TILE_EDGE,
+            };
+            preview::decode(&bytes, edge).unwrap_or_default()
         };
         if self.model.lock().unwrap().session != session {
             return Ok(Vec::new());
@@ -851,7 +877,7 @@ impl Engine {
                         },
                         |bytes| {
                             engine.in_flight.store(bytes, Ordering::Release);
-                            if last_update.elapsed() >= Duration::from_millis(150) {
+                            if last_update.elapsed() >= Duration::from_millis(400) {
                                 last_update = Instant::now();
                                 engine.emit("progress");
                             }

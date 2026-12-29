@@ -2,7 +2,7 @@
 
 mod engine;
 
-use engine::{Engine, SourceConfig};
+use engine::{Engine, PreviewSize, SourceConfig};
 use luciveho_protocol::{
     Filter, Folder, JobStatus, PlanInfo, Select, SelectionSummary, Status, Tile, View,
 };
@@ -86,9 +86,19 @@ fn set_viewport(state: StateRef<'_>, ids: Vec<String>, session_id: String, versi
 }
 
 #[tauri::command]
-async fn preview(state: StateRef<'_>, id: String, large: bool) -> Result<Response> {
+async fn preview(
+    state: StateRef<'_>,
+    id: String,
+    large: bool,
+    sharp: Option<bool>,
+) -> Result<Response> {
     let engine = state.inner().clone();
-    background(move || engine.preview(id, large).map(Response::new)).await
+    let size = match (large, sharp) {
+        (true, _) => PreviewSize::Viewer,
+        (false, Some(true)) => PreviewSize::SharpTile,
+        _ => PreviewSize::Thumbnail,
+    };
+    background(move || engine.preview(id, size).map(Response::new)).await
 }
 
 #[tauri::command]

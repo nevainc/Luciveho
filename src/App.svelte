@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, tick, untrack } from 'svelte';
-  import { api, reference, subscribe } from './lib/transport';
+  import { api, native, reference, subscribe } from './lib/transport';
   import { refraction, useRefraction } from './lib/glass';
   import { clamp, columns, lineAt, makeLayout, positionLine } from './lib/layout';
   import { monthLabel, quantity, size } from './lib/format';
@@ -60,6 +60,7 @@
   let anchorVersion = 0;
   let runningUpdate = false;
   let refreshAgain = false;
+  let catalogRefresh = false;
   let previewRequest = 0;
   let selectionQueue = Promise.resolve();
   let restoreFrame = false;
@@ -143,14 +144,18 @@
     }
   }
 
-  async function refresh() {
+  async function refresh(catalogChanged = true) {
+    catalogRefresh ||= catalogChanged;
     if (runningUpdate) { refreshAgain = true; return; }
     runningUpdate = true;
     try {
       do {
         refreshAgain = false;
+        const reload = catalogRefresh;
+        catalogRefresh = false;
         const next = await api.status();
-        if (next.sessionId !== status.sessionId || (!next.device && status.device)) {
+        const sourceChanged = next.sessionId !== status.sessionId || (!next.device && !!status.device);
+        if (sourceChanged) {
           closeViewer(false);
           navigation();
           ++queryVersion;
@@ -172,7 +177,7 @@
         }
         status = next;
         if (next.job?.state !== 'running') stopSignal = null;
-        await readView();
+        if (reload || sourceChanged) await readView();
         if (waitingForScan && next.state === 'ready') {
           waitingForScan = false;
           notice = '';
@@ -189,7 +194,7 @@
   onMount(() => {
     let dispose: (() => void) | undefined;
     let active = true;
-    void subscribe(() => { if (active) void refresh(); }).then((fn) => {
+    void subscribe((changed) => { if (active) void refresh(changed); }).then((fn) => {
       if (active) { dispose = fn; void refresh(); } else fn();
     }).catch(showError);
     void refresh();
@@ -546,7 +551,7 @@
 
 <svelte:window onkeydown={keys} onpointermove={moveBox} onpointerup={endBox} onpointercancel={endBox} />
 
-<div class="workspace" data-material={layoutMode} data-session={status.sessionId}>
+<div class="workspace" data-material={layoutMode} data-native={native ? '' : undefined} data-session={status.sessionId}>
   <div class="chrome">
     <TitleBar device={status.device} devicesOpen={modal === 'devices'} {history} showDevices={() => void showDevices()} />
     <LibraryToolbar {month} kind={filter.kind} {zoom} pickMonth={() => submenu = submenu === 'calendar' ? null : 'calendar'}
@@ -617,13 +622,15 @@
 
 {#if status.job && !current && (activeScopes || dismissedJob !== status.job.id)}
   {const job = $derived(status.job)}
-  <aside class="job-panel dialog-card" aria-label="Задание копирования" aria-live="polite">
-    <strong>{stopSignal === 'pause' ? 'Пауза после текущего файла' : stopSignal === 'cancel' ? 'Останавливаем копирование…' : jobNames[job.state] ?? job.state}</strong>
+  <aside class="job-panel dialog-card" aria-label="Задание копирования">
+    <strong aria-live="polite">{stopSignal === 'pause' ? 'Пауза после текущего файла' : stopSignal === 'cancel' ? 'Останавливаем копирование…' : jobNames[job.state] ?? job.state}</strong>
     <p>{job.completeItems} из {job.items} объектов · {job.copied + job.existing} из {job.files} файлов · {size(job.bytes)}</p>
     <p>Скопировано {job.copied} · Уже есть {job.existing} · Ошибок {job.failed}</p>
     {#if job.unknown}<p>Размер на iPhone неизвестен: {job.unknown}</p>{/if}
     {#if job.partialItems}<p>Неполных комплектов: {job.partialItems}</p>{/if}
-    {#each job.errors as error}<p>{error}</p>{/each}
+    {#if job.errors.length}
+      <details><summary>Подробности ошибок</summary>{#each job.errors as error}<p>{error}</p>{/each}</details>
+    {/if}
     <div class="job-actions">
       {#if activeScopes}
         <button disabled={!!stopSignal} onclick={() => stop(false)}>Пауза</button>

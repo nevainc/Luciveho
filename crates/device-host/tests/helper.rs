@@ -151,6 +151,37 @@ fn explicit_original_reads_the_photo_instead_of_its_thumbnail() {
 }
 
 #[test]
+fn sharper_tile_reads_only_photos_with_a_bounded_known_size() {
+    let mut host = spawn("", 2_000);
+    let (Reply::Page { resources, .. }, _) = host
+        .call(Request::Enumerate {
+            cursor: 0,
+            limit: 8,
+        })
+        .unwrap()
+    else {
+        panic!("page");
+    };
+    let mut photo = resources
+        .into_iter()
+        .find(|resource| resource.id == "p1")
+        .unwrap();
+    let tile = preview::read_tile(&mut host, &photo).unwrap();
+    assert!(
+        !preview::decode(&tile, preview::SHARP_TILE_EDGE)
+            .unwrap()
+            .is_empty()
+    );
+
+    // The helper has no object under this id. A read attempt would return an error.
+    photo.id = "missing".into();
+    for bytes in [None, Some(8 * 1024 * 1024 + 1)] {
+        photo.bytes = bytes;
+        assert!(preview::read_tile(&mut host, &photo).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn process_exit_without_end_is_read_failure() {
     let mut host = spawn("crash-stream", 2_000);
     host.call(Request::BeginRead { id: "p1".into() }).unwrap();
