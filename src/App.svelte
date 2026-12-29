@@ -372,7 +372,7 @@
 
   function beginBox(event: PointerEvent) {
     navigation();
-    if (!view || event.button !== 0 || (event.target as Element).closest('button')) return;
+    if (!view || boxOrigin || event.button !== 0 || (event.target as Element).closest('button:not(.tile[data-asset])')) return;
     boxOrigin = {x:event.clientX,y:event.clientY,scroll,toggle:event.ctrlKey || event.metaKey,pointer:event.pointerId,view};
   }
 
@@ -394,7 +394,10 @@
   function moveBox(event: PointerEvent) {
     if (!boxOrigin || boxOrigin.pointer !== event.pointerId) return;
     if (!boxPoint && Math.hypot(event.clientX - boxOrigin.x,event.clientY - boxOrigin.y) < 5) return;
-    if (!boxPoint) boxFrame = requestAnimationFrame(frameBox);
+    if (!boxPoint) {
+      gallery.setPointerCapture(event.pointerId);
+      boxFrame = requestAnimationFrame(frameBox);
+    }
     boxPoint = {x:event.clientX,y:event.clientY};
   }
 
@@ -567,8 +570,9 @@
     {#if !view?.count}
       <div class="empty"><strong>{messages[status.state] ?? 'Медиатека недоступна'}</strong>
         {#if status.deviceError && status.state !== 'waiting'}<span>{status.deviceError}</span>{/if}
+        {#if status.state === 'ready' && !status.found}<span>Если на iPhone есть кадры, разблокируйте его. Проверка повторится автоматически.</span>{/if}
         {#if status.state === 'choose'}<button onclick={showDevices}>Выбрать устройство</button>
-        {:else if ['waiting','access','busy','partial','error'].includes(status.state)}<button onclick={() => reconnect()}>Повторить подключение</button>{/if}
+        {:else if ['waiting','access','busy','partial','error'].includes(status.state) || (status.state === 'ready' && !status.found)}<button onclick={() => reconnect()}>Повторить подключение</button>{/if}
         {#if offerApple && ['waiting','access'].includes(status.state)}<button onclick={() => modal = 'apple'}>Установить Apple Devices</button>{/if}
       </div>
     {/if}

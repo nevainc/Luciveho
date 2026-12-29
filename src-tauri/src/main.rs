@@ -7,7 +7,9 @@ use luciveho_protocol::{
     Filter, Folder, JobStatus, PlanInfo, Select, SelectionSummary, Status, Tile, View,
 };
 use luciveho_store::Store;
-use std::{path::PathBuf, sync::Arc};
+#[cfg(feature = "test-source")]
+use std::path::PathBuf;
+use std::sync::Arc;
 use tauri::{AppHandle, Manager, State, ipc::Response};
 use tauri_plugin_dialog::DialogExt;
 
@@ -229,12 +231,14 @@ fn config() -> luciveho_store::Result<SourceConfig> {
         .parent()
         .ok_or("Путь к помощнику недоступен")?
         .join(name);
-    let mut config = SourceConfig {
+    let config = SourceConfig {
         executable,
         env: vec![],
         fixture: false,
         checkpoint: None,
     };
+    #[cfg(feature = "test-source")]
+    let mut config = config;
     #[cfg(feature = "test-source")]
     if let Some(root) = std::env::var_os("LUCIVEHO_FIXTURES") {
         config.fixture = true;

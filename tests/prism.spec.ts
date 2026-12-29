@@ -223,4 +223,18 @@ test('range, keyboard, day and marquee preserve selection semantics', async ({pa
   await page.mouse.up();
   await page.keyboard.up(multi);
   await expect(page.locator('.dock')).toHaveCount(0);
+
+  await page.mouse.move(first.x + 12, first.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(endX, endY, {steps:10});
+  await page.mouse.up();
+  await expect(page.locator('.dock')).toContainText('Выбрано 2');
+
+  await page.keyboard.down(multi);
+  await page.mouse.move(first.x + 12, first.y + 12);
+  await page.mouse.down();
+  await page.mouse.move(first.x + 30, first.y + 35, {steps:5});
+  await page.mouse.up();
+  await page.keyboard.up(multi);
+  await expect(page.locator('.dock')).toContainText('Выбрано 1');
 });

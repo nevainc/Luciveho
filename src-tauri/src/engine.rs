@@ -224,28 +224,28 @@ impl Engine {
         };
         let engine = self.clone();
         std::thread::spawn(move || {
-            let result = engine.scan(wanted.as_deref(), interactive);
-            let changed = if let Err(error) = result {
-                let mut model = engine.model.lock().unwrap();
-                let source = error.downcast_ref::<SourceError>();
-                let state = if model.device.is_some() && model.catalog.revision() > 0 {
-                    "partial"
-                } else {
-                    match source.map(|failure| failure.code.as_str()) {
-                        Some("platform") if !engine.config.fixture => "waiting",
-                        Some("access") => "access",
-                        Some("busy") => "busy",
-                        Some("disconnected") => "waiting",
-                        _ => "error",
-                    }
-                };
-                let detail = source.map(|failure| failure.detail.clone());
-                let changed = model.state != state || model.device_error != detail;
-                model.state = state.into();
-                model.device_error = detail;
-                changed
-            } else {
-                engine.model.lock().unwrap().device.is_some()
+            let changed = match engine.scan(wanted.as_deref(), interactive) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    let mut model = engine.model.lock().unwrap();
+                    let source = error.downcast_ref::<SourceError>();
+                    let state = if model.device.is_some() && model.catalog.revision() > 0 {
+                        "partial"
+                    } else {
+                        match source.map(|failure| failure.code.as_str()) {
+                            Some("platform") if !engine.config.fixture => "waiting",
+                            Some("access") => "access",
+                            Some("busy") => "busy",
+                            Some("disconnected") => "waiting",
+                            _ => "error",
+                        }
+                    };
+                    let detail = source.map(|failure| failure.detail.clone());
+                    let changed = model.state != state || model.device_error != detail;
+                    model.state = state.into();
+                    model.device_error = detail;
+                    changed
+                }
             };
             engine.scanning.store(false, Ordering::Release);
             if changed {
@@ -254,9 +254,11 @@ impl Engine {
         });
     }
 
-    fn scan(&self, wanted: Option<&str>, interactive: bool) -> Result<()> {
+    fn scan(&self, wanted: Option<&str>, interactive: bool) -> Result<bool> {
         let previous = self.host.lock().unwrap().take();
-        drop(previous);
+        if let Some(mut previous) = previous {
+            let _ = previous.call(Request::Close);
+        }
         if interactive {
             let mut model = self.model.lock().unwrap();
             model.state = "discovering".into();
@@ -302,25 +304,36 @@ impl Engine {
             self.emit("device-state");
         }
         let Some(device) = device else {
-            return Ok(());
+            return Ok(false);
         };
         let (Reply::Opened { device }, _) = host.call(Request::Open { id: device.id })? else {
             return Err("Не удалось открыть источник".into());
         };
-        {
+        let quiet_empty_check = {
             let mut model = self.model.lock().unwrap();
+            // WPD may open a recently reattached phone before it exposes any media.
+            // While a retry still has no rows, keep the same empty state on screen.
+            let quiet = !interactive
+                && matches!(model.state.as_str(), "ready" | "partial")
+                && model.catalog.count() == 0
+                && model.device.as_ref().is_some_and(|old| old.id == device.id);
             model.session = host.session();
             model.catalog = Catalog::default();
             model.viewport.clear();
             model.viewport_version = 0;
             model.plan = None;
             model.device = Some(device);
-            model.state = "scanning".into();
+            if !quiet {
+                model.state = "scanning".into();
+            }
             model.device_error = None;
-        }
+            quiet
+        };
         *self.previews.lock().unwrap() = Cache::default();
         *self.host.lock().unwrap() = Some(host);
-        self.emit("device-state");
+        if !quiet_empty_check {
+            self.emit("device-state");
+        }
         let mut cursor = 0;
         let mut partial = false;
         let mut emitted = false;
@@ -345,10 +358,16 @@ impl Engine {
             };
             partial |= failed;
             let new_resources = !resources.is_empty();
-            self.model.lock().unwrap().catalog.insert(resources);
+            {
+                let mut model = self.model.lock().unwrap();
+                model.catalog.insert(resources);
+                if quiet_empty_check && new_resources && !emitted {
+                    model.state = "scanning".into();
+                }
+            }
             if (new_resources && !emitted)
-                || last_update.elapsed() >= Duration::from_secs(1)
-                || next.is_none()
+                || ((!quiet_empty_check || emitted)
+                    && (last_update.elapsed() >= Duration::from_secs(1) || next.is_none()))
             {
                 self.emit("scan-batch");
                 emitted |= new_resources;
@@ -361,8 +380,11 @@ impl Engine {
             std::thread::yield_now();
         }
         self.refresh_copied()?;
-        self.model.lock().unwrap().state = if partial { "partial" } else { "ready" }.into();
-        Ok(())
+        let mut model = self.model.lock().unwrap();
+        let state = if partial { "partial" } else { "ready" };
+        let changed = model.state != state;
+        model.state = state.into();
+        Ok(changed)
     }
 
     pub fn watch(self: &Arc<Self>) {
@@ -379,11 +401,19 @@ impl Engine {
                 {
                     continue;
                 }
-                let (state, device) = {
+                let (state, device, found) = {
                     let model = engine.model.lock().unwrap();
-                    (model.state.clone(), model.device.clone())
+                    (
+                        model.state.clone(),
+                        model.device.clone(),
+                        model.catalog.count(),
+                    )
                 };
-                if matches!(state.as_str(), "waiting" | "access" | "busy" | "choose" | "error") {
+                if matches!(
+                    state.as_str(),
+                    "waiting" | "access" | "busy" | "choose" | "error"
+                ) || (matches!(state.as_str(), "ready" | "partial") && found == 0)
+                {
                     engine.connect_inner(None, false);
                 } else if let Some(device) = device {
                     let Ok(mut guard) = engine.host.try_lock() else {
