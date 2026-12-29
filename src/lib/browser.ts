@@ -1,5 +1,5 @@
 import fixture from '../../fixtures/prism.json';
-import type { Asset, Filter, Folder, Select, SelectionSummary, Tile, View } from './protocol';
+import type { Asset, Filter, Folder, JobStatus, Select, SelectionSummary, Tile, View } from './protocol';
 
 const params = new URLSearchParams(location.search);
 const mass = params.has('mass');
@@ -26,6 +26,7 @@ let revision = 0;
 let query = 0;
 let libraryRevision = 1;
 let folder: Folder | null = prism ? { path: 'D:\\Фото\\Лето', token: 'reference' } : null;
+let job: JobStatus | null = null;
 
 function summary(): SelectionSummary {
   let files = 0;
@@ -46,17 +47,27 @@ function summary(): SelectionSummary {
   return { revision, tracksNew: false, count: selected.size, hidden, samples, files, bytes: String(bytes), unknown };
 }
 
-export function subscribe(update: () => void) {
+export function subscribe(update: (catalogChanged: boolean) => void) {
   if (!scanTest) return () => {};
   const append = () => {
     const batch = ++libraryRevision;
     all.unshift(...Array.from({length: 10}, (_, index) => ({
       ...all[0], id: `inserted-${batch}-${index}`, date: `2030-01-${String(batch).padStart(2,'0')}`,
     })));
-    update();
+    update(true);
+  };
+  const progress = () => {
+    const copied = (job?.copied ?? 0) + 1;
+    job = {id:'test', state:'running', path:'', items:20, files:20, copied, completeItems:copied,
+      partialItems:0, existing:0, unknown:0, failed:0, errors:[], bytes:String(copied * 1000)};
+    update(false);
   };
   window.addEventListener('luciveho-test-batch',append);
-  return () => window.removeEventListener('luciveho-test-batch',append);
+  window.addEventListener('luciveho-test-progress',progress);
+  return () => {
+    window.removeEventListener('luciveho-test-batch',append);
+    window.removeEventListener('luciveho-test-progress',progress);
+  };
 }
 
 export async function call(command: string, args: Record<string, unknown>): Promise<unknown> {
@@ -71,7 +82,7 @@ export async function call(command: string, args: Record<string, unknown>): Prom
 async function respond(command: string, args: Record<string, unknown>): Promise<unknown> {
   switch (command) {
     case 'status': return { sessionId: 'ref', sequence: 0, device: prism ? 'iPhone 17 Pro' : 'FakeSource · тестовый источник',
-      state: scanTest ? 'scanning' : 'ready', found:all.length, deviceError:null, destination: folder, job: null };
+      state: scanTest ? 'scanning' : 'ready', found:all.length, deviceError:null, destination: folder, job };
     case 'devices': return [];
     case 'history': return [];
     case 'query': {

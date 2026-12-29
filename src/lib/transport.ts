@@ -36,7 +36,7 @@ export const api = {
   openResult: (id: string) => call<void>('open_result', { id }),
 };
 export async function subscribe(update: (catalogChanged: boolean) => void) {
-  if (browser) return (await browser).subscribe(() => update(true));
+  if (browser) return (await browser).subscribe(update);
   if (!native) return () => {};
   const listeners = await Promise.all(['device-state','scan-batch','progress','finished'].map((topic) =>
     listen(topic, () => update(topic !== 'progress'))));

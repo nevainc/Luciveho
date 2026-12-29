@@ -157,6 +157,30 @@ test('scan batches preserve the visible frame and discard delayed navigation and
   await expect(page.locator('.dock')).toContainText('Выбрано 1');
 });
 
+test('copy progress updates counters without querying or replacing gallery tiles', async ({page}) => {
+  await page.addInitScript(() => {
+    const requests: string[] = [];
+    Object.assign(window, {
+      lucivehoTestResponse: (name: string) => { requests.push(name); },
+      progressRequests: () => requests.splice(0),
+    });
+  });
+  await page.goto('/?scan-test');
+  const firstTile = page.locator('.gallery button[data-asset]').first();
+  await expect(firstTile).toBeVisible();
+  await firstTile.evaluate((tile) => tile.setAttribute('data-progress-probe', ''));
+  await page.evaluate('progressRequests()');
+  for (let copied = 1; copied <= 3; copied++) {
+    await page.evaluate(() => dispatchEvent(new Event('luciveho-test-progress')));
+    await expect(page.getByLabel('Задание копирования')).toContainText(`Скопировано ${copied}`);
+  }
+  const requests = await page.evaluate<string[]>('progressRequests()');
+  expect(requests.filter((name) => name === 'status')).toHaveLength(3);
+  expect(requests).not.toContain('query');
+  expect(requests).not.toContain('page');
+  await expect(firstTile).toHaveAttribute('data-progress-probe', '');
+});
+
 test('Prism releases viewer filters and holds heap after repeated scrolls', async ({page},testInfo) => {
   await page.setViewportSize({width:1440,height:900});
   await page.goto('/?prism');
