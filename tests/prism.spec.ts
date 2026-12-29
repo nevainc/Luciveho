@@ -21,14 +21,17 @@ for (const [width,height] of [[1440,900],[1366,768]]) {
       await page.goto('/?prism' + (viewer ? '&viewer' : ''));
       if (viewer) {
         await expect(page.locator('.viewer .shot')).toBeVisible();
+        await expect(page.locator('.viewer .shot')).toHaveClass(/contain/);
+        await page.getByRole('button',{name:'Показать кадр целиком'}).click();
         await expect(page.locator('.film img')).toHaveCount(10);
       } else {
         await expect(page.locator('.dock')).toContainText('7 файлов, 186 МБ');
         await expect(page.locator('.tile img').first()).toBeVisible();
         await expect(page.locator('.stack img')).toHaveCount(3);
         await expect.poll(() => page.locator('.virtual-line .tile').evaluateAll((tiles) => {
-          const inView = tiles.filter((tile) => tile.getBoundingClientRect().top < innerHeight);
-          return inView.length >= 15 && inView.every((tile) => {
+          const galleryBottom = document.querySelector('.gallery')!.getBoundingClientRect().bottom;
+          const inView = tiles.filter((tile) => tile.getBoundingClientRect().top < galleryBottom);
+          return inView.length >= 10 && inView.every((tile) => {
             const image = tile.querySelector('img');
             return image?.complete && image.naturalWidth > 0;
           });
@@ -39,9 +42,15 @@ for (const [width,height] of [[1440,900],[1366,768]]) {
       const updated = await page.screenshot({path:join(directory,`prism-${scene}-${width}-app.png`)});
       const a = PNG.sync.read(original);
       const b = PNG.sync.read(updated);
-      const diff = new PNG({width,height});
-      const pixels = pixelmatch(a.data,b.data,diff.data,width,height,{threshold:.18});
-      const rate = pixels / (width * height);
+      const comparedHeight = viewer ? height : await page.locator('.gallery').evaluate((gallery) => {
+        const bottom = gallery.getBoundingClientRect().bottom;
+        if (bottom > document.querySelector('.dock')!.getBoundingClientRect().top) throw Error('Copy panel covers the gallery');
+        return Math.floor(bottom);
+      });
+      const end = width * comparedHeight * 4;
+      const diff = new PNG({width,height:comparedHeight});
+      const pixels = pixelmatch(a.data.subarray(0,end),b.data.subarray(0,end),diff.data,width,comparedHeight,{threshold:.18});
+      const rate = pixels / (width * comparedHeight);
       console.log(scene,width,height,`difference ${(100*rate).toFixed(2)}%`);
       await writeFile(join(directory,`prism-${scene}-${width}-diff.png`),PNG.sync.write(diff));
       expect(rate).toBeLessThan(.04);
@@ -59,8 +68,15 @@ test('keyboard, double click, and filtered selection', async ({page}) => {
   await page.setViewportSize({width:1440,height:900});
   await page.goto('/?prism');
   const boat = page.getByRole('button',{name:'IMG_8376.JPG',exact:true});
+  const thumbnailWidth = await boat.locator('img').evaluate(async (node) => {
+    const img = node as HTMLImageElement;
+    await img.decode();
+    return img.naturalWidth;
+  });
   await boat.dblclick();
-  await expect(page.locator('.viewer .shot')).toBeVisible();
+  const original = page.locator('.viewer .shot');
+  await expect(original).toHaveClass(/contain/);
+  await expect.poll(() => original.evaluate((img) => (img as HTMLImageElement).naturalWidth)).toBeGreaterThan(thumbnailWidth);
   await page.keyboard.press('Escape');
   await expect(page.locator('.dock')).toContainText('Выбрано 6');
   await page.getByRole('button',{name:'Видео',exact:true}).click();

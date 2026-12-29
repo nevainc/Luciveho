@@ -1,5 +1,46 @@
+use crate::import::Stream;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
+use luciveho_protocol::Resource;
+use luciveho_source::SourceError;
 use std::io::Cursor;
+
+const MAX_ORIGINAL_BYTES: usize = 128 * 1024 * 1024;
+pub const ORIGINAL_VIEW_EDGE: u32 = 4096;
+
+pub fn read_original(
+    source: &mut impl Stream,
+    resource: &Resource,
+) -> luciveho_store::Result<Vec<u8>> {
+    let limit_error = || {
+        SourceError::new(
+            "originalTooLarge",
+            "Фото больше 128 МБ. Скопируйте файл для просмотра.",
+        )
+    };
+    if resource
+        .bytes
+        .is_some_and(|size| size > MAX_ORIGINAL_BYTES as u64)
+    {
+        return Err(limit_error().into());
+    }
+    source.begin(&resource.id)?;
+    let mut bytes = Vec::new();
+    let mut block = Vec::new();
+    let result = loop {
+        match source.next(&mut block) {
+            Ok(false) if !bytes.is_empty() => return Ok(bytes),
+            Ok(true) if !block.is_empty() && block.len() <= MAX_ORIGINAL_BYTES - bytes.len() => {
+                bytes.extend_from_slice(&block)
+            }
+            Ok(true) if block.is_empty() => break Err("Пустой блок оригинала фото".into()),
+            Ok(true) => break Err(limit_error().into()),
+            Ok(false) => break Err("Оригинал фото пуст".into()),
+            Err(error) => break Err(error),
+        }
+    };
+    source.cancel();
+    result
+}
 
 fn decode_image(bytes: &[u8], limit: u32) -> luciveho_store::Result<Vec<u8>> {
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;

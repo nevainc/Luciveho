@@ -281,6 +281,9 @@ fn main() {
             app.manage(engine.clone());
             engine.connect(None);
             engine.watch();
+            if let Some(window) = app.get_webview_window("main") {
+                show_main_window(&window)?;
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -308,4 +311,21 @@ fn main() {
         ])
         .run(tauri::generate_context!())
         .expect("Luciveho window");
+}
+
+fn show_main_window(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    if let Some(monitor) = window.current_monitor()?.or(window.primary_monitor()?) {
+        let area = monitor.work_area();
+        let inner = window.inner_size()?;
+        let width = inner.width.min(area.size.width * 9 / 10);
+        let height = inner.height.min(area.size.height * 9 / 10);
+        if width != inner.width || height != inner.height {
+            window.set_size(tauri::PhysicalSize::new(width, height))?;
+        }
+        let outer = window.outer_size()?;
+        let x = area.position.x + area.size.width.saturating_sub(outer.width) as i32 / 2;
+        let y = area.position.y + area.size.height.saturating_sub(outer.height) as i32 / 2;
+        window.set_position(tauri::PhysicalPosition::new(x, y))?;
+    }
+    window.show()
 }

@@ -1,6 +1,6 @@
 #![cfg(feature = "fake-source")]
 
-use luciveho_core::device::DeviceHost;
+use luciveho_core::{device::DeviceHost, preview};
 use luciveho_protocol::{Reply, Request};
 use std::{path::Path, time::Duration};
 
@@ -112,6 +112,42 @@ fn timeout_crash_and_new_session() {
             .is_ok()
         );
     }
+}
+
+#[test]
+fn explicit_original_reads_the_photo_instead_of_its_thumbnail() {
+    let mut host = spawn("", 2_000);
+    let (Reply::Page { resources, .. }, _) = host
+        .call(Request::Enumerate {
+            cursor: 0,
+            limit: 8,
+        })
+        .unwrap()
+    else {
+        panic!("page");
+    };
+    let photo = resources
+        .iter()
+        .find(|resource| resource.id == "p1")
+        .unwrap();
+    let (Reply::Image, thumbnail) = host
+        .call(Request::Thumbnail {
+            id: photo.id.clone(),
+            large: false,
+        })
+        .unwrap()
+    else {
+        panic!("thumbnail");
+    };
+    let original = preview::read_original(&mut host, photo).unwrap();
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mockups/assets/media/124.jpg");
+    assert_eq!(original, std::fs::read(fixture).unwrap());
+    assert_ne!(original, thumbnail);
+    assert!(
+        !preview::decode(&original, preview::ORIGINAL_VIEW_EDGE)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]

@@ -7,12 +7,13 @@
   import type { Tile } from '../lib/protocol';
   let { tile, tiles, session, close, navigate, step, toggle }:
     { tile: Tile; tiles: Tile[]; session: string; close: () => void; navigate: (id: string) => void; step: (delta: number) => void; toggle: () => void } = $props();
-  let contain = $state(false);
+  let contain = $state(true);
   let info = $state(false);
 </script>
 
 <div class="viewer">
-  <Preview id={tile.asset.id} {session} label={tile.asset.name} large placeholder className={'shot' + (contain ? ' contain' : '')} />
+  <Preview id={tile.asset.id} {session} label={tile.asset.name} original={tile.asset.kind === 'photo'}
+    large placeholder className={'shot' + (contain ? ' contain' : '')} />
   <header class="onPhoto">
     <button data-glass="5" class="backToGrid" onclick={close} {@attach glass}><Icon name="left" /><span>Медиатека</span></button>
     <div class="caption"><strong>{dateLabel(tile.asset.date,true)}</strong><small>{tile.asset.date?.slice(11,16)}</small></div>

@@ -3,9 +3,10 @@ use luciveho_core::{
     device::DeviceHost,
     disk,
     import::{self, CANCEL, Checkpoint, PAUSE, RUN},
+    preview,
 };
 use luciveho_protocol::{
-    Device, Filter, Folder, PlanInfo, Reply, Request, Select, Status, Tile, View,
+    Device, Filter, Folder, Kind, PlanInfo, Reply, Request, Select, Status, Tile, View,
 };
 use luciveho_source::SourceError;
 use luciveho_store::{FileEntry, Job, Result, Store};
@@ -24,7 +25,6 @@ use uuid::Uuid;
 
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 2048;
-const PHOTO_PREVIEW_LIMIT: u64 = 8 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct SourceConfig {
@@ -518,6 +518,7 @@ impl Engine {
         if self.running.load(Ordering::Acquire) {
             return Err(retry().into());
         }
+        let original = large && resource.kind == Kind::Photo;
         let _decode = self.decode.try_lock().map_err(|_| retry())?;
         let bytes = {
             let mut guard = self.host.lock().unwrap();
@@ -527,55 +528,38 @@ impl Engine {
             if self.running.load(Ordering::Acquire) {
                 return Err(retry().into());
             }
-            match host.call(Request::Thumbnail {
-                id: resource.id.clone(),
-                large,
-            }) {
-                Ok((Reply::Image, bytes)) if !bytes.is_empty() => bytes,
-                Err(error)
-                    if matches!(
-                        error.code.as_str(),
-                        "busy" | "access" | "timeout" | "disconnected"
-                    ) =>
-                {
-                    return Err(retry().into());
-                }
-                _ if resource.kind == luciveho_protocol::Kind::Photo
-                    && resource.bytes.is_some_and(|n| n <= PHOTO_PREVIEW_LIMIT)
-                    && large =>
-                {
-                    let mut bytes = vec![];
-                    if matches!(
-                        host.call(Request::BeginRead { id: resource.id }),
-                        Ok((Reply::Ok, _))
-                    ) {
-                        loop {
-                            match host.call(Request::NextBlock) {
-                                Ok((Reply::Block, block))
-                                    if bytes.len() + block.len()
-                                        <= PHOTO_PREVIEW_LIMIT as usize =>
-                                {
-                                    bytes.extend(block)
-                                }
-                                Ok((Reply::End, _)) => break,
-                                _ => {
-                                    let _ = host.call(Request::Cancel);
-                                    bytes.clear();
-                                    break;
-                                }
-                            }
-                        }
+            if original {
+                preview::read_original(host, &resource).map_err(|error| {
+                    if error
+                        .downcast_ref::<SourceError>()
+                        .is_some_and(preview_can_retry)
+                    {
+                        return retry().into();
                     }
-                    bytes
+                    error
+                })?
+            } else {
+                match host.call(Request::Thumbnail {
+                    id: resource.id,
+                    large,
+                }) {
+                    Ok((Reply::Image, bytes)) => bytes,
+                    Err(error) if preview_can_retry(&error) => return Err(retry().into()),
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
             }
         };
-        let data = if bytes.is_empty() {
+        let data = if original {
+            preview::decode(&bytes, preview::ORIGINAL_VIEW_EDGE).map_err(|_| {
+                SourceError::new(
+                    "originalCodec",
+                    "Windows не смогла открыть формат оригинала. Файл можно скопировать.",
+                )
+            })?
+        } else if bytes.is_empty() {
             bytes
         } else {
-            luciveho_core::preview::decode(&bytes, if large { 2400 } else { 720 })
-                .unwrap_or_default()
+            preview::decode(&bytes, if large { 2400 } else { 720 }).unwrap_or_default()
         };
         if self.model.lock().unwrap().session != session {
             return Ok(Vec::new());
@@ -914,4 +898,11 @@ impl Engine {
             .store(if cancel { CANCEL } else { PAUSE }, Ordering::Release);
         Ok(())
     }
+}
+
+fn preview_can_retry(error: &SourceError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "busy" | "access" | "timeout" | "disconnected"
+    )
 }

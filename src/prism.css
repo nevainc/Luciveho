@@ -309,7 +309,8 @@ button { transition: scale 125ms ease }
 #app, .workspace { height: 100dvh }
 .workspace { display: flex; flex-direction: column; overflow: hidden }
 .workspace .chrome { flex-shrink: 0 }
-.gallery { overflow: auto; overflow-anchor: none; scrollbar-width: none; flex: 1; position: relative; outline: none; overscroll-behavior: contain }
+.workspace .dock { position: relative; inset: auto; translate: none; flex: none; margin: 10px auto clamp(12px, 2.8vh, 30px) }
+.gallery { overflow: auto; overflow-anchor: none; scrollbar-width: none; flex: 1; min-height: 0; position: relative; outline: none; overscroll-behavior: contain }
 .gallery::-webkit-scrollbar { display: none }
 .ledger { position: relative; }
 .virtual-line { position: absolute; inset-inline: 0; }

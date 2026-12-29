@@ -49,8 +49,8 @@ pub fn decode(bytes: &[u8], limit: u32) -> Result<Pixels> {
             || width > 12_000
             || height > 12_000
             || limit == 0
-            || limit > 2400
-            || u64::from(width) * u64::from(height) > 40_000_000
+            || limit > 4096
+            || u64::from(width) * u64::from(height) > 65_000_000
         {
             return Err(windows::core::Error::from_hresult(
                 windows::Win32::Foundation::E_INVALIDARG,
