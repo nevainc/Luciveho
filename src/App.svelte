@@ -13,6 +13,7 @@
   import PhotoViewer from './components/PhotoViewer.svelte';
 
   const empty: SelectionSummary = { revision: 0, tracksNew: false, count: 0, files: 0, bytes: '0', hidden: 0, unknown: 0, samples: [] };
+  const tilePageSize = 32;
   let status = $state<Status>({ sessionId:'', sequence:0, state:'waiting', found:0, deviceError:null, device:null, destination:null, job:null });
   let filter = $state<Filter>({ kind:null, newOnly:false });
   let view = $state<View>();
@@ -209,9 +210,14 @@
   }
 
   async function readTiles(currentView: View, visible: typeof viewport, selected: SelectionSummary, session: string, retry: number) {
-    const start = visible[0]?.start ?? 0;
-    const end = visible.at(-1);
-    const count = end ? end.start + end.count - start : 0;
+    const lastRow = visible.at(-1);
+    if (!lastRow || !currentView.count) return;
+    const visibleStart = visible[0].start;
+    const visibleEnd = lastRow.start + lastRow.count;
+    // Keep an extra page on each side so moving between virtual rows can reuse tiles.
+    const start = Math.max(0, (Math.floor(visibleStart / tilePageSize) - 1) * tilePageSize);
+    const end = Math.min(currentView.count, (Math.ceil(visibleEnd / tilePageSize) + 1) * tilePageSize);
+    const count = end - start;
     const key = [currentView.id,currentView.revision,start,count,selected.revision,session,retry].join(':');
     if (count < 1 || key === pageKey) return;
     pageKey = key;
@@ -230,7 +236,11 @@
         }
         if (!latest()) return;
       }
-      const ids = [...film.map((tile) => tile.asset.id),...selected.samples,...rows.map((tile) => tile.asset.id)];
+      const visibleTiles = rows.slice(visibleStart - start, visibleEnd - start);
+      const ids = Array.from(new Set([
+        ...film.map((tile) => tile.asset.id), ...selected.samples,
+        ...visibleTiles.map((tile) => tile.asset.id), ...rows.map((tile) => tile.asset.id),
+      ]));
       // The preview hint must never prevent a known tile from being clickable.
       void publishViewport(ids,session).catch(() => { if (latest()) pageError = 'Не удалось запросить миниатюры'; });
       page = {view:currentView,tiles:new Map(rows.map((tile,index) => [start + index,tile]))};

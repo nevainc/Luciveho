@@ -157,6 +157,30 @@ test('scan batches preserve the visible frame and discard delayed navigation and
   await expect(page.locator('.dock')).toContainText('Выбрано 1');
 });
 
+test('scrolling reuses nearby tiles across visible row changes', async ({page}) => {
+  test.setTimeout(60_000);
+  await page.addInitScript(() => {
+    let pages = 0;
+    Object.assign(window, {
+      lucivehoTestResponse: (name: string) => { if (name === 'page') pages++; },
+      tilePageCount: () => pages,
+    });
+  });
+  await page.goto('/?mass&scan-test');
+  await expect(page.locator('.gallery button[data-asset]').first()).toBeVisible({timeout:25_000});
+  const before = await page.evaluate<number>('tilePageCount()');
+  await page.locator('.gallery').evaluate(async (gallery) => {
+    for (let step = 1; step <= 24; step++) {
+      gallery.scrollTop = step * 240;
+      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    }
+  });
+  const requests = await page.evaluate<number>('tilePageCount()') - before;
+  console.log({scrollTilePageRequests: requests});
+  expect(requests, `Tile page requests during the scroll: ${requests}`).toBeLessThan(9);
+  await expect(page.locator('.gallery button[data-asset]').first()).toBeVisible();
+});
+
 test('copy progress updates counters without querying or replacing gallery tiles', async ({page}) => {
   await page.addInitScript(() => {
     const requests: string[] = [];
