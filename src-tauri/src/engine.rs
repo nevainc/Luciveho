@@ -38,6 +38,7 @@ struct Plan {
     job: Job,
     files: Vec<FileEntry>,
     revision: u32,
+    session: u64,
     token: String,
 }
 
@@ -673,7 +674,7 @@ impl Engine {
         by_month: bool,
         allow_partial: bool,
     ) -> Result<PlanInfo> {
-        let (source, path, groups, selection, incomplete) = {
+        let (source, path, groups, selection, incomplete, session) = {
             let model = self.model.lock().unwrap();
             let selection = model.catalog.summary();
             if selection.revision != revision {
@@ -704,6 +705,7 @@ impl Engine {
                 model.catalog.selected_resources(),
                 selection,
                 incomplete,
+                model.session,
             )
         };
         let (job, files) = import::new_job(source, Path::new(&path), by_month, groups)?;
@@ -717,6 +719,7 @@ impl Engine {
             job,
             files,
             revision,
+            session,
             token,
         });
         Ok(plan)
@@ -730,7 +733,8 @@ impl Engine {
                 .take()
                 .filter(|plan| plan.job.id == id)
                 .ok_or("План недоступен")?;
-            if model.catalog.summary().revision != plan.revision
+            if model.session != plan.session
+                || model.catalog.summary().revision != plan.revision
                 || model
                     .folder
                     .as_ref()

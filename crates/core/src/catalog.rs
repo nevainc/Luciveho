@@ -84,12 +84,17 @@ impl Catalog {
 
     pub fn insert(&mut self, batch: Vec<Resource>) {
         let mut changed = false;
+        let mut selection_changed = false;
         for resource in batch {
             if !self.seen.insert(resource.id.clone()) {
                 continue;
             }
             changed = true;
             let id = resource.group.as_ref().unwrap_or(&resource.id).clone();
+            let was_selected = self
+                .entries
+                .get(&id)
+                .is_some_and(|entry| self.selection.has(&id, entry.asset.kind));
             let entry = self.entries.entry(id.clone()).or_insert_with(|| Entry {
                 asset: Asset {
                     id,
@@ -127,9 +132,13 @@ impl Catalog {
                 .saturating_add(resource.bytes.unwrap_or_default());
             entry.asset.bytes = entry.known.to_string();
             entry.resources.push(resource);
+            selection_changed |=
+                was_selected || self.selection.has(&entry.asset.id, entry.asset.kind);
         }
         if changed {
             self.revision += 1;
+        }
+        if selection_changed {
             self.selection_revision += 1;
         }
     }
@@ -495,6 +504,39 @@ mod tests {
             height: None,
             duration: None,
         }
+    }
+
+    #[test]
+    fn scan_changes_selection_revision_only_when_selected_resources_change() {
+        let mut catalog = Catalog::default();
+        let photo = resource(1, Kind::Photo);
+        catalog.insert(vec![photo.clone()]);
+        let view = catalog.query(Filter::default());
+        let selection = catalog
+            .select(
+                Select::One {
+                    id: photo.id.clone(),
+                },
+                view.id,
+                view.revision,
+            )
+            .unwrap();
+
+        catalog.insert(vec![resource(2, Kind::Photo)]);
+        assert_eq!(catalog.summary().revision, selection.revision);
+        assert!(catalog.revision() > view.revision);
+
+        let mut linked = resource(3, Kind::Video);
+        linked.group = Some(photo.id);
+        catalog.insert(vec![linked]);
+        assert_eq!(catalog.summary().files, 2);
+        assert!(catalog.summary().revision > selection.revision);
+
+        let view = catalog.query(Filter::default());
+        let selection = catalog.select(Select::All, view.id, view.revision).unwrap();
+        catalog.insert(vec![resource(4, Kind::Photo)]);
+        assert!(catalog.summary().revision > selection.revision);
+        assert_eq!(catalog.summary().files, selection.files + 1);
     }
     #[test]
     fn unrelated_sidecars_require_explicit_selection() {
